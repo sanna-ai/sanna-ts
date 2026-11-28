@@ -220,7 +220,10 @@ function writeGatewayYaml(opts: {
 }
 
 async function startFromYaml(configPath: string, sink: ReceiptSink): Promise<Client> {
-  const config = loadGatewayConfig(configPath);
+  return startGateway(loadGatewayConfig(configPath), sink);
+}
+
+async function startGateway(config: GatewayConfig, sink: ReceiptSink): Promise<Client> {
   const gw = new SannaGateway(config, sink);
   gateway = gw;
   await gw.start();

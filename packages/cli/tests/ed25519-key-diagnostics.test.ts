@@ -23,6 +23,7 @@ import {
   loadConstitution,
   createConstitutionApproval,
   addConstitutionApproval,
+  buildReceiptConstitutionRef,
 } from "@sanna-ai/core";
 import type { Constitution } from "@sanna-ai/core";
 
@@ -156,8 +157,13 @@ describe("CLI refuses non-Ed25519 key files with actionable diagnostics", () => 
       const approver = generateKeypair();
       const ed448 = generateKeyPairSync("ed448");
 
+      const constPath = join(dir, "signed.yaml");
+      saveConstitution(signConstitution(makeConstitution(), author.privateKey, "test@sanna.dev"), constPath);
+      const constitution = loadConstitution(constPath);
+
       const receipt = generateReceipt({
         correlation_id: "cli-ed448-json",
+        constitution_ref: buildReceiptConstitutionRef(constitution, author.publicKey),
         inputs: { q: "test" },
         outputs: { r: "result" },
         checks: [{ check_id: "C1", passed: true, severity: "info", evidence: null }],
@@ -165,9 +171,6 @@ describe("CLI refuses non-Ed25519 key files with actionable diagnostics", () => 
       signReceipt(receipt, operator.privateKey, "operator");
       const receiptPath = writePem("receipt.json", JSON.stringify(receipt));
 
-      const constPath = join(dir, "signed.yaml");
-      saveConstitution(signConstitution(makeConstitution(), author.privateKey, "test@sanna.dev"), constPath);
-      const constitution = loadConstitution(constPath);
       const env = addConstitutionApproval(
         createConstitutionApproval(constitution, author.publicKey, { requester: "r" }),
         constitution, author.publicKey, approver.privateKey, [approver.publicKey],

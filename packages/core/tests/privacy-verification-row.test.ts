@@ -150,7 +150,7 @@ const ORIGINAL_OUTPUTS = { content: [{ type: "text", text: "Noted." }] };
 /** Mirror the TS gateway emitter: digest the original content, then strip. */
 function strippedCall(opts: { declaration?: unknown; omitDeclaration?: boolean } = {}): R {
   const gw: R = { server_name: "garden-notes" };
-  if (!opts.omitDeclaration) gw.content_omission = structuredClone(opts.declaration ?? OMISSION);
+  if (!opts.omitDeclaration) gw.content_omission = structuredClone(opts.declaration === undefined ? OMISSION : opts.declaration);
   const r = generateReceipt({
     correlation_id: "gw-privacyrow01",
     inputs: structuredClone(ORIGINAL_INPUTS),

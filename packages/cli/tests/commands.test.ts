@@ -40,7 +40,7 @@ import type { Constitution, CheckResult } from "@sanna-ai/core";
 import { POLICY_PRESERVATION_YAML, policySemantics } from "../../core/tests/fixtures/policy-semantics.js";
 import { PYTHON_APPROVED_YAML } from "../../core/tests/fixtures/identity-approval.js";
 import { constitutionToSignableDict, computeCanonicalSignableJson } from "../../core/src/constitution.js";
-import { getKeyId, sign } from "../../core/src/crypto.js";
+import { sign } from "../../core/src/crypto.js";
 import { hashObj } from "../../core/src/hashing.js";
 
 function makeConstitution(): Constitution {
