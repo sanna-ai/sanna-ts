@@ -52,6 +52,14 @@ export {
   computeFileContentHash,
   signConstitution,
   saveConstitution,
+  computeConstitutionHash,
+  inspectConstitutionPolicyHash,
+} from "./constitution.js";
+
+export type {
+  ConstitutionPolicyHashStatus,
+  ConstitutionPolicyHashInspection,
+  LegacyPolicyHashScope,
 } from "./constitution.js";
 
 export {

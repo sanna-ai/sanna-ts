@@ -90,7 +90,9 @@ report such keys as not verifying.
 - `loadConstitution(path)` — load and parse YAML constitution
 - `parseConstitution(data)` — parse raw object to typed Constitution
 - `validateConstitutionData(data)` — validate structure, returns error list
-- `verifyConstitutionSignature(constitution, publicKey)` — verify Ed25519 signature
+- `verifyConstitutionSignature(constitution, publicKey)` — verify Ed25519 signature (and that the stored `policy_hash` describes the signed content)
+- `computeConstitutionHash(constitution)` — protocol `policy_hash` (policy core only, authored list order normalized; matches the Python SDK)
+- `inspectConstitutionPolicyHash(constitution, publicKey)` — report whether the stored `policy_hash` is the protocol hash, a historical TS signable-form hash, missing, or unrecognized
 - `computeFileContentHash(path)` — SHA-256 content hash of a file
 
 ### Authority Evaluator

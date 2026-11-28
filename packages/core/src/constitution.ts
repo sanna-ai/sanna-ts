@@ -1193,6 +1193,224 @@ export function computeCanonicalSignableJson(constitution: Constitution, signing
   return canonicalize(sanitized);
 }
 
+// ── Protocol policy hash ─────────────────────────────────────────────
+
+/** v2 signable fields that make up the protocol policy core (spec §5.3 "policy_hash scope"). */
+const POLICY_CORE_FIELDS = [
+  "identity",
+  "boundaries",
+  "trust_tiers",
+  "halt_conditions",
+  "invariants",
+  "authority_boundaries",
+  "trusted_sources",
+  "reasoning",
+] as const;
+
+/**
+ * Compute the protocol policy_hash of a constitution (Python
+ * `compute_constitution_hash`).
+ *
+ * Per spec §5.3, policy_hash covers a subset of the v2 signable fields:
+ * identity, boundaries, trust_tiers, halt_conditions, invariants,
+ * [authority_boundaries], [trusted_sources], [reasoning]. It does NOT cover
+ * provenance (including all signature metadata), schema_version,
+ * escalation_targets, cli_permissions, api_permissions, composition, version,
+ * or the stored policy_hash itself, so the result depends only on the policy
+ * content and is stable across re-signing, key rotation and signing version.
+ *
+ * Like Python, the projection is order-independent for authored lists:
+ * boundaries, halt_conditions and invariants are sorted by `id`, and each of
+ * trust_tiers.autonomous / requires_approval / prohibited is sorted by string.
+ * Ordering is by Unicode code point (Python `str` ordering), and the sort is
+ * stable. This applies to the hash projection only; v1/v2 signature material
+ * keeps the authored array order.
+ *
+ * Returns the 64-hex SHA-256 of the canonical JSON of that subset.
+ */
+export function computeConstitutionHash(constitution: Constitution): string {
+  const v2 = _constitutionToSignableDictV2(constitution);
+  const core: Record<string, unknown> = {};
+  for (const field of POLICY_CORE_FIELDS) {
+    if (field in v2) core[field] = v2[field];
+  }
+
+  const byId = (items: unknown): unknown[] =>
+    [...(items as Array<Record<string, unknown>>)].sort((a, b) =>
+      _comparePythonStr(String(a.id), String(b.id)),
+    );
+  const byValue = (items: unknown): unknown[] =>
+    [...((items ?? []) as unknown[])].sort((a, b) => _comparePythonStr(String(a), String(b)));
+
+  core.boundaries = byId(core.boundaries);
+  core.halt_conditions = byId(core.halt_conditions);
+  core.invariants = byId(core.invariants);
+  const tiers = core.trust_tiers as Record<string, unknown>;
+  core.trust_tiers = {
+    ...tiers,
+    autonomous: byValue(tiers.autonomous),
+    requires_approval: byValue(tiers.requires_approval),
+    prohibited: byValue(tiers.prohibited),
+  };
+
+  return hashObj(core);
+}
+
+/**
+ * Compare strings by Unicode code point, as Python's `str` ordering does.
+ * (JS `<` and the default sort compare UTF-16 code units, which order
+ * supplementary-plane characters before U+E000..U+FFFF.)
+ */
+function _comparePythonStr(a: string, b: string): number {
+  const ia = a[Symbol.iterator]();
+  const ib = b[Symbol.iterator]();
+  for (;;) {
+    const x = ia.next();
+    const y = ib.next();
+    if (x.done) return y.done ? 0 : -1;
+    if (y.done) return 1;
+    const cx = x.value.codePointAt(0)!;
+    const cy = y.value.codePointAt(0)!;
+    if (cx !== cy) return cx - cy;
+  }
+}
+
+/**
+ * The hash earlier releases of this SDK stored as policy_hash: SHA-256 of the
+ * sanitized signable dict at the signature's own signing version, with the
+ * signature block attached (value blanked) and policy_hash set to whatever the
+ * input carried before signing (`prior`).
+ */
+function _legacySignableHash(c: Constitution, signingVersion: number, prior: string | null): string {
+  return hashObj(constitutionToSignableDict({ ...c, policy_hash: prior }, signingVersion));
+}
+
+/**
+ * Scope of a stored policy_hash that historical releases of this SDK wrote.
+ *
+ * `prior_policy_hash` records what the document carried when it was signed:
+ * "none" (first signing) or "core" (re-signing a document whose stored hash
+ * was the protocol core hash of the same content, e.g. Python-signed).
+ */
+export interface LegacyPolicyHashScope {
+  scope: "ts_signable_form";
+  signing_version: number;
+  prior_policy_hash: "none" | "core";
+}
+
+export type ConstitutionPolicyHashStatus =
+  /** Stored hash equals the protocol policy core hash of the content. */
+  | "core"
+  /**
+   * Stored hash is a historical TypeScript SDK hash over the signable form
+   * (it covers signature metadata and is NOT the cross-SDK protocol hash).
+   * Only reported when the Ed25519 signature verifies under the supplied key.
+   */
+  | "legacy_ts_signable"
+  /** No policy_hash stored. */
+  | "missing"
+  /** Neither the core hash nor a cryptographically verified legacy form. */
+  | "unrecognized";
+
+export interface ConstitutionPolicyHashInspection {
+  status: ConstitutionPolicyHashStatus;
+  stored_policy_hash: string | null;
+  /** Protocol policy core hash recomputed from the content. */
+  core_policy_hash: string;
+  /** Raw Ed25519 result (scheme dispatch + v1 unbound-control guard), before the policy_hash check. */
+  signature_verified: boolean;
+  /** Present only when status is "legacy_ts_signable". */
+  legacy: LegacyPolicyHashScope | null;
+}
+
+/**
+ * Ed25519 verification of the signable bytes only. Returns the signing version
+ * on success, or null. Does not check policy_hash against the content.
+ */
+function _verifiedSigningVersion(constitution: Constitution, publicKey: KeyObject): number | null {
+  const sig = constitution.provenance.signature;
+  if (!sig?.value || !isEd25519Key(publicKey) || sig.key_id !== getKeyId(publicKey)) return null;
+  try {
+    const version = _parseSigningVersion(sig.scheme);
+    const candidates = version === 1
+      ? _v1SignableCandidates(constitution)
+      : [constitutionToSignableDict(constitution, version)];
+    const value = sig.value;
+    for (const dict of candidates) {
+      const data = Buffer.from(canonicalize(sanitizeForSigning(dict)), "utf-8");
+      if (verify(data, value, publicKey)) return version;
+    }
+  } catch {
+    // Malformed or unsupported signing material cannot authenticate a revision.
+  }
+  return null;
+}
+
+/**
+ * Classify the stored policy_hash. `verifiedVersion` must come from a
+ * successful Ed25519 verification, or be null; legacy forms are only
+ * recognized for cryptographically verified documents.
+ */
+function _classifyPolicyHash(
+  c: Constitution,
+  verifiedVersion: number | null,
+): { status: ConstitutionPolicyHashStatus; core: string; legacy: LegacyPolicyHashScope | null } {
+  const core = computeConstitutionHash(c);
+  const stored = c.policy_hash;
+  if (!stored) return { status: "missing", core, legacy: null };
+  if (stored === core) return { status: "core", core, legacy: null };
+  if (verifiedVersion !== null) {
+    const priors: Array<[LegacyPolicyHashScope["prior_policy_hash"], string | null]> = [
+      ["none", null],
+      ["core", core],
+    ];
+    for (const [label, prior] of priors) {
+      if (_legacySignableHash(c, verifiedVersion, prior) === stored) {
+        return {
+          status: "legacy_ts_signable",
+          core,
+          legacy: { scope: "ts_signable_form", signing_version: verifiedVersion, prior_policy_hash: label },
+        };
+      }
+    }
+  }
+  return { status: "unrecognized", core, legacy: null };
+}
+
+/**
+ * Report how a constitution's stored policy_hash relates to its content.
+ *
+ * - "core": the protocol policy hash (matches Python and receipts produced by
+ *   either SDK for this content).
+ * - "legacy_ts_signable": a hash written by an earlier release of this SDK over
+ *   the whole signable form, including signature metadata. It identifies only
+ *   this exact signed document, is not the cross-SDK protocol hash, and is
+ *   reported only when the signature verifies under `publicKey`. Re-sign with
+ *   signConstitution to migrate to the core hash.
+ * - "missing" / "unrecognized": no hash, or a hash that is neither of the
+ *   above (including legacy-shaped hashes without a valid signature).
+ *
+ * Limit: a legacy hash is recognized only if the document carried no
+ * policy_hash, or the core hash of the same content, when it was signed. A
+ * document re-signed by an earlier release while carrying a previous legacy
+ * hash cannot be reproduced (that prior value is not stored anywhere) and is
+ * reported "unrecognized"; verifyConstitutionSignature fails closed for it.
+ */
+export function inspectConstitutionPolicyHash(
+  constitution: Constitution,
+  publicKey: KeyObject,
+): ConstitutionPolicyHashInspection {
+  const verifiedVersion = _verifiedSigningVersion(constitution, publicKey);
+  const { status, core, legacy } = _classifyPolicyHash(constitution, verifiedVersion);
+  return {
+    status,
+    stored_policy_hash: constitution.policy_hash ?? null,
+    core_policy_hash: core,
+    signature_verified: verifiedVersion !== null,
+    legacy,
+  };
+}
+
 /**
  * Verify a constitution's Ed25519 signature.
  *
@@ -1216,32 +1434,20 @@ export function computeCanonicalSignableJson(constitution: Constitution, signing
  * over the frozen v1 bytes plus identity.identity_claims exactly as
  * persisted. A non-empty claim list is never accepted under the frozen
  * claim-free bytes (that would mean the claims are unsigned).
+ *
+ * A stored policy_hash must also match the content: either the protocol core
+ * hash (computeConstitutionHash) or a historical TS signable-form hash that
+ * this signature authenticates (see inspectConstitutionPolicyHash). Any other
+ * stored hash returns false even when the Ed25519 check passes, so receipts
+ * are never bound to a hash that does not describe the signed policy.
  */
 export function verifyConstitutionSignature(
   constitution: Constitution,
   publicKey: KeyObject,
 ): boolean {
-  const sig = constitution.provenance.signature;
-  if (!sig || !sig.value) return false;
-  // Only an Ed25519 key can verify a constitution_sig_v* signature.
-  if (!isEd25519Key(publicKey)) return false;
-
-  const expectedKeyId = getKeyId(publicKey);
-  if (sig.key_id !== expectedKeyId) return false;
-
-  let candidates: Record<string, unknown>[];
-  try {
-    const version = _parseSigningVersion(sig.scheme);
-    candidates = version === 1 ? _v1SignableCandidates(constitution) : [constitutionToSignableDict(constitution, version)];
-  } catch {
-    // Unrecognized scheme, malformed scheme, or unsupported version: not verifiable
-    return false;
-  }
-
-  const value = sig.value;
-  return candidates.some((dict) =>
-    verify(Buffer.from(canonicalize(sanitizeForSigning(dict)), "utf-8"), value, publicKey),
-  );
+  const version = _verifiedSigningVersion(constitution, publicKey);
+  if (version === null) return false;
+  return _classifyPolicyHash(constitution, version).status !== "unrecognized";
 }
 
 /**
@@ -1296,6 +1502,10 @@ function _unretainableEmbeddedApproval(c: Constitution): string | null {
 
 /**
  * Compute policy_hash and add Ed25519 signature to a constitution.
+ *
+ * policy_hash is the protocol policy core hash (computeConstitutionHash), so
+ * re-signing the same policy yields the same policy_hash regardless of signer,
+ * key, time, signing version or any stale policy_hash on the input.
  *
  * signingVersion defaults to 2 (SAN-492). Pass signingVersion=1 only to
  * re-sign legacy constitutions under the v1 canonical form. v1 signing throws
@@ -1356,12 +1566,11 @@ export function signConstitution(
   const signed: Constitution = structuredClone(constitution);
   signed.provenance = { ...signed.provenance, signature: sigBlock };
 
-  // Pass 1: compute policy_hash (signable dict still has policy_hash=null)
-  const preDict = constitutionToSignableDict(signed, signingVersion);
-  const preSanitized = sanitizeForSigning(preDict);
-  signed.policy_hash = hashObj(preSanitized);
+  // Protocol policy hash: content only, independent of the signature block,
+  // signing version and any policy_hash the input already carried.
+  signed.policy_hash = computeConstitutionHash(signed);
 
-  // Pass 2: rebuild signable dict with correct policy_hash, then sign
+  // Sign the signable dict, which binds that policy_hash.
   const signableDict = constitutionToSignableDict(signed, signingVersion);
   const sanitized = sanitizeForSigning(signableDict);
   const canonical = canonicalize(sanitized);

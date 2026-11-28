@@ -14,6 +14,20 @@ Format: Keep a Changelog. Versioning: Semantic Versioning.
 - `packages/core/tests/fixtures/python-json-dumps-vectors.json` + `python-json-dumps-vectors.test.ts`: cross-language vectors (expected CPython output strings; the fixture embeds a CPython one-liner to confirm them).
 - `packages/gateway/tests/receipt-privacy.test.ts`: the filtered error-code oracle is replaced by the full signed verdict (`valid`, zero errors) for actual manifest / call / anomaly receipts; a per-`content_mode` startup-manifest evidence row (authentic schema-valid `constitution_ref`, full-schema validation, name treatment matching the configured mode, receipt-set parent resolution); an end-to-end Unicode-key marker row; and the manifest-failure parent-link regression.
 
+## [Unreleased] -- Constitution policy_hash cross-SDK parity
+
+### Fixed
+- `@sanna-ai/core`: `signConstitution` now writes the protocol `policy_hash` -- Python `compute_constitution_hash`, i.e. SHA-256 of the canonical JSON of the policy-core subset of the v2 signable form (identity, boundaries, trust_tiers, halt_conditions, invariants, [authority_boundaries], [trusted_sources], [reasoning]; spec Section 5.3 "policy_hash scope"), with boundaries, halt_conditions and invariants sorted by `id` and each of `trust_tiers.autonomous` / `requires_approval` / `prohibited` sorted by string (Unicode code-point order, as Python sorts), so the hash does not depend on authored list order. Signature material (v1 and v2 signable bytes) keeps the authored order. Previously it hashed the whole sanitized signable dict, which included provenance, the signature block (key_id, signed_by, signed_at, scheme) and whatever `policy_hash` the input already carried. New TS signatures therefore produced a hash Python never computes, and re-signing identical policy changed the hash. The new value depends only on policy content: it is the same for any signer, key, time, signing version (v1 or v2) and any stale input hash, and equals the Python value for every vector in `spec/fixtures/constitution-signable-vectors*.json` and both Python-signed spec constitutions. v1 and v2 signable bytes are unchanged.
+
+### Added
+- `computeConstitutionHash(constitution)` -- the protocol policy hash.
+- `inspectConstitutionPolicyHash(constitution, publicKey)` -- reports `status` (`core`, `legacy_ts_signable`, `missing`, `unrecognized`), the stored and recomputed core hash, the raw signature result, and for legacy documents the legacy scope (`signing_version`, `prior_policy_hash`: `none` | `core`). `legacy_ts_signable` is reported only when the Ed25519 signature verifies under the supplied key.
+- `sanna verify-constitution` prints `Hash: LEGACY ...` for a historical TS signable-form hash (still exit 0) and `Hash: FAILED -- policy_hash ... does not match the constitution content` when the signature is valid but the stored hash is not.
+
+### Security
+- `verifyConstitutionSignature` now also requires the stored `policy_hash` to describe the signed content: either the core hash, or a historical TS signable-form hash that this signature authenticates. A validly signed document carrying a fabricated or stale hash (e.g. a core rule edited and re-signed while keeping the old hash) now returns `false`, so receipts are not bound to a hash that does not describe the policy. Documents without a stored `policy_hash` are unaffected.
+- Compatibility limit: a historical TS hash is recognized only when the document carried no `policy_hash`, or the core hash of the same content, at signing time (first signing, or re-signing a Python-signed document). A document re-signed by an earlier TS release while it already carried an earlier TS hash cannot be reproduced -- that prior value is not stored -- so it is reported `unrecognized` and `verifyConstitutionSignature` fails closed for it. Remedy: re-sign with this release, which writes the core hash. Historical TS hashes are not the cross-SDK protocol hash; receipts that referenced them keep that value as written.
+
 ## [Unreleased] -- 2026-07-10 (SAN-836)
 
 ### Changed

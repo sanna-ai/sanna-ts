@@ -2,6 +2,7 @@ import { Command } from "commander";
 import {
   loadConstitution,
   verifyConstitutionSignature,
+  inspectConstitutionPolicyHash,
   listV1UnboundControls,
   computeFileContentHash,
   loadPublicKey,
@@ -56,13 +57,30 @@ export async function runVerifyConstitution(
     process.exitCode = 1;
     return;
   }
+  const hashInfo = inspectConstitutionPolicyHash(constitution, publicKey);
+  if (!valid && hashInfo.signature_verified) {
+    console.error(
+      `Hash:      FAILED — policy_hash ${constitution.policy_hash.slice(0, 16)}... does not match the ` +
+        `constitution content (expected ${hashInfo.core_policy_hash.slice(0, 16)}...).`,
+    );
+    process.exitCode = 1;
+    return;
+  }
   if (!valid) {
     console.error("Signature: FAILED — signature does not match public key.");
     process.exitCode = 1;
     return;
   }
 
-  console.log(`Hash:      VALID (${constitution.policy_hash.slice(0, 16)}...)`);
+  if (hashInfo.status === "legacy_ts_signable") {
+    console.log(
+      `Hash:      LEGACY (${constitution.policy_hash.slice(0, 16)}...) — historical TypeScript ` +
+        `signable-form hash; not the cross-SDK protocol policy hash ` +
+        `(${hashInfo.core_policy_hash.slice(0, 16)}...). Re-sign to migrate.`,
+    );
+  } else {
+    console.log(`Hash:      VALID (${constitution.policy_hash.slice(0, 16)}...)`);
+  }
   console.log(`Signature: VALID (key_id=${sig.key_id}, scheme=${sig.scheme})`);
   console.log(`Agent:     ${constitution.identity.agent_name}`);
   console.log(`Status:    VERIFIED`);

@@ -39,6 +39,9 @@ import type { KeyObject } from "node:crypto";
 import type { Constitution, CheckResult } from "@sanna-ai/core";
 import { POLICY_PRESERVATION_YAML, policySemantics } from "../../core/tests/fixtures/policy-semantics.js";
 import { PYTHON_APPROVED_YAML } from "../../core/tests/fixtures/identity-approval.js";
+import { constitutionToSignableDict, computeCanonicalSignableJson } from "../../core/src/constitution.js";
+import { getKeyId, sign } from "../../core/src/crypto.js";
+import { hashObj } from "../../core/src/hashing.js";
 
 function makeConstitution(): Constitution {
   return {
@@ -316,6 +319,68 @@ describe("CLI Commands (unit tests via imports)", () => {
       const saved = yaml.load(readFileSync(outPath, "utf-8")) as Record<string, any>;
       expect(saved.identity.identity_claims).toEqual(source.identity.identity_claims);
       expect("approval" in saved).toBe(false);
+    });
+
+    it("verify-constitution reports policy_hash scope: core, legacy TS, and content mismatch", async () => {
+      const { runVerifyConstitution } = await import("../src/commands/verify-constitution.js");
+      const keypair = generateKeypair("cli-policy-hash");
+      const pubPath = join(tmpDir, "ph.pub");
+      writeFileSync(pubPath, exportPublicKeyPem(keypair.publicKey));
+
+      // Correctly signed with a caller-chosen stored policy_hash (v2 bytes).
+      const signWithHash = (c: Constitution, policyHash: string | null, signedAt: string): Constitution => {
+        const s = structuredClone(c);
+        s.provenance = {
+          ...s.provenance,
+          signature: {
+            value: "", key_id: getKeyId(keypair.privateKey), signed_by: "test@sanna.dev",
+            signed_at: signedAt, scheme: "constitution_sig_v2",
+          },
+        };
+        // null: replay the pre-fix SDK (hash of the signable dict as it stands).
+        s.policy_hash = policyHash ?? hashObj(constitutionToSignableDict(s, 2));
+        s.provenance.signature!.value = sign(
+          Buffer.from(computeCanonicalSignableJson(s, 2), "utf-8"),
+          keypair.privateKey,
+        );
+        return s;
+      };
+
+      const run = async (c: Constitution, name: string) => {
+        const path = join(tmpDir, name);
+        saveConstitution(c, path);
+        const logs: string[] = [];
+        const errs: string[] = [];
+        const origLog = console.log;
+        const origErr = console.error;
+        console.log = (...args: unknown[]) => logs.push(args.join(" "));
+        console.error = (...args: unknown[]) => errs.push(args.join(" "));
+        try {
+          process.exitCode = 0;
+          await runVerifyConstitution(path, { publicKey: pubPath });
+          return { logs: logs.join("\n"), errs: errs.join("\n"), code: process.exitCode };
+        } finally {
+          console.log = origLog;
+          console.error = origErr;
+          process.exitCode = 0;
+        }
+      };
+
+      const current = await run(signConstitution(makeConstitution(), keypair.privateKey, "test@sanna.dev"), "core.yaml");
+      expect(current.code).toBe(0);
+      expect(current.logs).toContain("Hash:      VALID");
+      expect(current.logs).toContain("Status:    VERIFIED");
+
+      const legacy = await run(signWithHash(makeConstitution(), null, "2026-02-01T00:00:00.000Z"), "legacy.yaml");
+      expect(legacy.code).toBe(0);
+      expect(legacy.logs).toContain("Hash:      LEGACY");
+      expect(legacy.logs).toContain("not the cross-SDK protocol policy hash");
+      expect(legacy.logs).toContain("Status:    VERIFIED");
+
+      const fabricated = await run(signWithHash(makeConstitution(), "ab".repeat(32), "2026-02-02T00:00:00.000Z"), "fab.yaml");
+      expect(fabricated.code).toBe(1);
+      expect(fabricated.logs).not.toContain("VERIFIED");
+      expect(fabricated.errs).toContain("does not match the constitution content");
     });
   });
 
