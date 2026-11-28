@@ -54,6 +54,16 @@ export interface AgentIdentity {
   domain: string;
   description: string;
   extensions: Record<string, unknown>;
+  /**
+   * Provider identity claims (`identity.identity_claims`), retained exactly as
+   * authored on the wire (each claim object, including its provider
+   * `signature`, is kept verbatim). Present only when the source carries the
+   * key. Whenever present (an explicit `[]` or `null` included) it is bound
+   * by the v2 author signature as persisted, as in Python `_identity_dict`.
+   * The frozen TS v1 form never covered it; a v1 signature is trusted with
+   * claims only if it verifies over Python's claim-bearing v1 form.
+   */
+  identity_claims?: Record<string, unknown>[] | null;
 }
 
 export interface Invariant {
@@ -174,6 +184,15 @@ export interface Constitution {
   composition?: Composition | null;
   reasoning?: ReasoningConfig | null;
   version?: string;
+  /**
+   * Embedded approval chain (top-level `approval`, e.g. Python
+   * `{records: [...]}` including prior-version history), retained verbatim.
+   * Present only when the source carries the key. Approval evidence is signed
+   * by approvers over its own records and is never part of the author's v1/v2
+   * signable form or policy_hash. signConstitution refuses while it holds any
+   * record, since a new author signature would invalidate that evidence.
+   */
+  approval?: Record<string, unknown> | null;
 }
 
 // ── CLI Permissions types ────────────────────────────────────────────

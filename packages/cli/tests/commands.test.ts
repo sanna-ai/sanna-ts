@@ -38,6 +38,7 @@ import {
 import type { KeyObject } from "node:crypto";
 import type { Constitution, CheckResult } from "@sanna-ai/core";
 import { POLICY_PRESERVATION_YAML, policySemantics } from "../../core/tests/fixtures/policy-semantics.js";
+import { PYTHON_APPROVED_YAML } from "../../core/tests/fixtures/identity-approval.js";
 
 function makeConstitution(): Constitution {
   return {
@@ -264,6 +265,57 @@ describe("CLI Commands (unit tests via imports)", () => {
       );
       const signed = signConstitution(authored, keypair.privateKey, "test@sanna.dev");
       expect(signed.provenance.signature!.scheme).toBe("constitution_sig_v2");
+    });
+
+    it("sanna sign refuses (writing nothing) to invalidate a genuine Python approval; claims kept once approval is removed", async () => {
+      const { runSign } = await import("../src/commands/sign.js");
+      const { runVerifyConstitution } = await import("../src/commands/verify-constitution.js");
+      const keypair = generateKeypair("cli-claims");
+      const keyPath = join(tmpDir, "claims.key");
+      const pubPath = join(tmpDir, "claims.pub");
+      writeFileSync(keyPath, exportPrivateKeyPem(keypair.privateKey));
+      writeFileSync(pubPath, exportPublicKeyPem(keypair.publicKey));
+
+      // Exact-revision approval (content_hash ≠ policy_hash): in-place and
+      // --output signing both refuse before any write.
+      const approvedPath = join(tmpDir, "approved.yaml");
+      const refusedOut = join(tmpDir, "refused-out.yaml");
+      writeFileSync(approvedPath, PYTHON_APPROVED_YAML, "utf-8");
+      await expect(runSign(approvedPath, { privateKey: keyPath })).rejects.toThrow(/Refusing to re-sign/);
+      await expect(runSign(approvedPath, { privateKey: keyPath, output: refusedOut })).rejects.toThrow(
+        /Refusing to re-sign/,
+      );
+      expect(readFileSync(approvedPath, "utf-8")).toBe(PYTHON_APPROVED_YAML);
+      expect(existsSync(refusedOut)).toBe(false);
+
+      // Approval explicitly removed: signing proceeds and carries the claims unchanged.
+      const source = yaml.load(PYTHON_APPROVED_YAML) as Record<string, any>;
+      delete source.approval;
+      const unapprovedPath = join(tmpDir, "unapproved.yaml");
+      writeFileSync(unapprovedPath, yaml.dump(source, { lineWidth: -1 }), "utf-8");
+      const outPath = join(tmpDir, "unapproved-signed.yaml");
+
+      const logs: string[] = [];
+      const errs: string[] = [];
+      const origLog = console.log;
+      const origErr = console.error;
+      console.log = (...args: unknown[]) => logs.push(args.join(" "));
+      console.error = (...args: unknown[]) => errs.push(args.join(" "));
+      try {
+        process.exitCode = 0;
+        await runSign(unapprovedPath, { privateKey: keyPath, signedBy: "signer@sanna.dev", output: outPath });
+        await runVerifyConstitution(outPath, { publicKey: pubPath });
+      } finally {
+        console.log = origLog;
+        console.error = origErr;
+      }
+      expect(errs).toEqual([]);
+      expect(process.exitCode).toBe(0);
+      expect(logs.join("\n")).toContain("Status:    VERIFIED");
+
+      const saved = yaml.load(readFileSync(outPath, "utf-8")) as Record<string, any>;
+      expect(saved.identity.identity_claims).toEqual(source.identity.identity_claims);
+      expect("approval" in saved).toBe(false);
     });
   });
 
