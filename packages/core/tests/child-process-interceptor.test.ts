@@ -1485,6 +1485,8 @@ describe(
       expect(ext).toBeDefined();
       expect(ext.attempted_command).toBe("<redacted>");
       expect(ext.suppression_basis).toBe("session_manifest");
+      // Spec 2.22.5: no cleartext duplicate of the protected name in inputs.query.
+      expect((anomaly as any).inputs.query).toBe("subprocess name=<redacted>");
     });
 
     it("hashes_only mode: attempted_command matches 64-hex", async () => {
@@ -1505,6 +1507,7 @@ describe(
       expect(ext).toBeDefined();
       expect(ext.attempted_command).toMatch(/^[0-9a-f]{64}$/);
       expect(ext.suppression_basis).toBe("session_manifest");
+      expect((anomaly as any).inputs.query).toBe(`subprocess name=${ext.attempted_command}`);
     });
 
     it("full mode: attempted_command emits raw (regression guard)", async () => {
@@ -1525,6 +1528,7 @@ describe(
       expect(ext).toBeDefined();
       expect(ext.attempted_command).toBe("curl");
       expect(ext.suppression_basis).toBe("session_manifest");
+      expect((anomaly as any).inputs.query).toBe("subprocess name=curl");
     });
   },
 );

@@ -20,6 +20,10 @@ import {
   verifySessionManifestReceipt,
   verifyInvocationAnomalyReceipt,
   VALID_ANOMALY_EVENT_TYPES,
+  isExactRedactionMarker,
+  anomalyQueryIsTreated,
+  protectedEventRetainedPaths,
+  CROSS_RECEIPT_CHECK_NAMES,
 } from "./verifier-manifest.js";
 
 // ── Regex patterns ───────────────────────────────────────────────────
@@ -379,6 +383,101 @@ function classifyGatewayHashesOnly(receipt: Record<string, unknown>): {
   return out;
 }
 
+/**
+ * Exact fingerprint-bound omission declaration the gateway records at
+ * extensions["com.sanna.gateway"].content_omission for hashes_only call
+ * receipts (extensions participate in the fingerprint). Mirrors Python
+ * verify._HASHES_ONLY_CONTENT_OMISSION and gateway hashesOnlyContentOmission().
+ */
+function isExactContentOmission(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  const keys = Object.keys(v).sort();
+  const expectedKeys = ["content_mode", "independently_rehashable", "omitted_paths", "retained_digests"];
+  if (keys.length !== expectedKeys.length || keys.some((k, i) => k !== expectedKeys[i])) return false;
+  const arrEq = (a: unknown, b: string[]) =>
+    Array.isArray(a) && a.length === b.length && a.every((x, i) => x === b[i]);
+  return (
+    v.content_mode === "hashes_only" &&
+    arrEq(v.omitted_paths, ["inputs", "outputs"]) &&
+    arrEq(v.retained_digests, ["context_hash", "output_hash"]) &&
+    v.independently_rehashable === false
+  );
+}
+
+/**
+ * Attribute a hashes_only content omission to the emitter (spec 2.14).
+ * Mirrors Python verify._check_hashes_only_attribution.
+ *
+ * content_mode is unfingerprinted metadata, so on its own it cannot attribute
+ * the omission of inputs/outputs. A stripped gateway call receipt is
+ * attributed when EITHER it carries the exact fingerprint-bound
+ * content_omission declaration, OR (supported legacy receipts emitted before
+ * the declaration existed) its Ed25519 signature was verified against the
+ * caller-supplied trusted public key. Otherwise: HASHES_ONLY_OMISSION_UNATTESTED.
+ * A malformed declaration, or one on a receipt that is not a stripped
+ * hashes_only gateway call, is rejected regardless of signature.
+ */
+function checkHashesOnlyAttribution(
+  receipt: Record<string, unknown>,
+  stripped: boolean,
+  signatureVerified: boolean,
+): { errors: string[]; warnings: string[] } {
+  const out = { errors: [] as string[], warnings: [] as string[] };
+  const extensions = receipt.extensions;
+  const gatewayExt =
+    typeof extensions === "object" && extensions !== null && !Array.isArray(extensions)
+      ? (extensions as Record<string, unknown>)["com.sanna.gateway"]
+      : undefined;
+  const present =
+    typeof gatewayExt === "object" && gatewayExt !== null && !Array.isArray(gatewayExt) &&
+    Object.prototype.hasOwnProperty.call(gatewayExt, "content_omission");
+
+  if (present && !isExactContentOmission((gatewayExt as Record<string, unknown>).content_omission)) {
+    out.errors.push(
+      "HASHES_ONLY_OMISSION_DECLARATION_MALFORMED: " +
+        "extensions['com.sanna.gateway'].content_omission must be exactly " +
+        "{content_mode: 'hashes_only', omitted_paths: ['inputs', 'outputs'], " +
+        "retained_digests: ['context_hash', 'output_hash'], " +
+        "independently_rehashable: false}",
+    );
+    return out;
+  }
+  if (present && !stripped) {
+    out.errors.push(
+      "HASHES_ONLY_OMISSION_DECLARATION_MISMATCH: content_omission is " +
+        "declared but the receipt is not a content_mode='hashes_only' gateway " +
+        "call receipt with empty inputs/outputs (claim/state mismatch)",
+    );
+    return out;
+  }
+  if (!stripped) return out;
+
+  if (present) {
+    out.warnings.push(
+      "HASHES_ONLY_OMISSION_DECLARED: content omission attributed by the " +
+        "fingerprint-bound extensions['com.sanna.gateway'].content_omission " +
+        "declaration; context_hash/output_hash were not independently recomputed",
+    );
+  } else if (signatureVerified) {
+    out.warnings.push(
+      "HASHES_ONLY_LEGACY_SIGNED: legacy hashes_only receipt without a " +
+        "content_omission declaration; omission attributed via the verified " +
+        "trusted receipt signature; context_hash/output_hash were not " +
+        "independently recomputed",
+    );
+  } else {
+    out.errors.push(
+      "HASHES_ONLY_OMISSION_UNATTESTED: content_mode='hashes_only' gateway " +
+        "call omits inputs/outputs without a fingerprint-bound " +
+        "extensions['com.sanna.gateway'].content_omission declaration and no " +
+        "trusted receipt signature was verified; the omission cannot be " +
+        "attributed to the emitter",
+    );
+  }
+  return out;
+}
+
 function checkStatusConsistency(receipt: Record<string, unknown>): string[] {
   const errors: string[] = [];
   const checks = (receipt.checks as Record<string, unknown>[]) ?? [];
@@ -490,11 +589,13 @@ function checkTimestamp(receipt: Record<string, unknown>): string[] {
 }
 
 /**
- * Verify a value is a well-formed spec section 2.11.1 redaction marker.
+ * Verify a value is an exact spec section 2.11.1 redaction marker.
  *
- * A valid marker has shape: `{__redacted__: true, original_hash: "<64-hex>"}`.
+ * A valid marker has exactly the shape
+ * `{__redacted__: true, original_hash: "<64-hex>"}` -- extra keys or arrays
+ * are malformed (schema RedactionMarker is additionalProperties:false).
  *
- * TS parallel of sanna-repo Python `_is_redaction_marker` at verify.py:668.
+ * TS parallel of sanna-repo Python `_is_redaction_marker` in verify.py.
  * Internal helper for `checkGatewayRedactionMarkersCorrect`. NOT exported.
  *
  * Note: this helper validates the DICT marker shape for spec section 2.11.1
@@ -504,16 +605,18 @@ function checkTimestamp(receipt: Record<string, unknown>): string[] {
  * helpers cover non-overlapping scopes.
  */
 function isRedactionMarker(value: unknown): boolean {
-  if (typeof value !== "object" || value === null) return false;
-  const obj = value as Record<string, unknown>;
-  if (obj.__redacted__ !== true) return false;
-  const oh = obj.original_hash;
-  return typeof oh === "string" && /^[a-f0-9]{64}$/.test(oh);
+  return isExactRedactionMarker(value);
 }
+
+const MARKER_MALFORMED_DETAIL =
+  "malformed (expected exactly {__redacted__: true, original_hash: " +
+  "<64-char lowercase hex>}; missing/invalid original_hash or extra keys)";
 
 /**
  * Known redactable call slots that `redacted_fields` may declare: the
- * canonical library-mode fields and the gateway's actual call fields.
+ * canonical library-mode fields, the gateway's actual call fields, and
+ * inputs.query (schema-declared marker slot: inputs.query oneOf
+ * RedactionMarker). Mirrors Python verify._GATEWAY_REDACTION_SLOTS.
  */
 const REDACTABLE_CALL_SLOTS: ReadonlyMap<string, { container: "inputs" | "outputs"; key: string }> =
   new Map([
@@ -521,7 +624,35 @@ const REDACTABLE_CALL_SLOTS: ReadonlyMap<string, { container: "inputs" | "output
     ["outputs.response", { container: "outputs", key: "response" }],
     ["inputs.args", { container: "inputs", key: "args" }],
     ["outputs.content", { container: "outputs", key: "content" }],
+    ["inputs.query", { container: "inputs", key: "query" }],
   ]);
+
+/**
+ * Name-treated event (spec 2.14 / 2.22.5) that carries no call content.
+ * Mirrors Python verify._is_protected_name_event_without_call_content.
+ *
+ * session_manifest / *_invocation_anomaly receipts protect names inside
+ * extensions (validated by verifier-manifest.ts), not with 2.11.1 call
+ * markers. Under content_mode='redacted' they need no call marker ONLY when
+ * inputs/outputs carry nothing but the documented query (shared rule:
+ * protectedEventRetainedPaths):
+ * - session_manifest: query absent/empty, "session_manifest" or an exact marker;
+ * - anomalies: query absent/empty, an exact marker, or the treated
+ *   `<prefix><treated name>` form (anomalyQueryIsTreated);
+ * - every other inputs/outputs value is null/undefined, "" or an exact
+ *   2.11.1 marker.
+ */
+function isProtectedNameEventWithoutCallContent(receipt: Record<string, unknown>): boolean {
+  const eventType = receipt.event_type;
+  const isManifest = eventType === "session_manifest";
+  const isAnomaly = typeof eventType === "string" && VALID_ANOMALY_EVENT_TYPES.has(eventType);
+  if (!isManifest && !isAnomaly) return false;
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  if (!isObj(receipt.inputs) || !isObj(receipt.outputs)) return false;
+  if (protectedEventRetainedPaths(receipt).length > 0) return false;
+  return anomalyQueryIsTreated(receipt);
+}
 
 /**
  * Verify content_mode declaration matches actual spec section 2.11.1 marker state.
@@ -544,17 +675,19 @@ const REDACTABLE_CALL_SLOTS: ReadonlyMap<string, { container: "inputs" | "output
  * addition, paths explicitly declared in `redacted_fields` (spec section
  * 2.11.2) are checked: the TypeScript gateway emits tool-call content at
  * inputs.args / outputs.content and declares those paths when it redacts
- * them. Declarations are restricted to those four known slots
- * (REDACTABLE_CALL_SLOTS); any other declared path is rejected under
- * content_mode='redacted'. Every declared path must hold a valid marker under
+ * them. Declarations are restricted to the known slots in
+ * REDACTABLE_CALL_SLOTS (the four above plus schema-declared inputs.query);
+ * any other declared path is rejected under content_mode='redacted'. Every
+ * declared path must hold an exact two-field marker under
  * content_mode='redacted', and must NOT hold one under content_mode='full'.
  * Undeclared values at other paths are never reinterpreted as a redaction
  * claim (raw tool arguments may legitimately be marker-shaped).
  *
  * Manifest-family receipts (event_type session_manifest / *_invocation_anomaly)
  * use content_mode for spec section 2.14 / 2.22.5 NAME treatment, validated by
- * verifier-manifest.ts, not for 2.11.1 call-content markers. They are therefore
- * exempt from rule 1 unless they declare redacted_fields.
+ * verifier-manifest.ts, not for 2.11.1 call-content markers. They are exempt
+ * from rule 1 only when they carry no call content beyond the documented
+ * (treated) query -- see isProtectedNameEventWithoutCallContent.
  *
  * If future spec changes extend the redactable-field set, this function must
  * be updated in lockstep with the Python counterpart at sanna-repo's
@@ -604,13 +737,13 @@ export function checkGatewayRedactionMarkersCorrect(receipt: Record<string, unkn
   }
   const anyDeclaredValid = declared.some((d) => d.validMarker);
 
-  const eventType = receipt.event_type as string | null | undefined;
-  const isNameTreatedEvent =
-    eventType === "session_manifest" ||
-    (typeof eventType === "string" && VALID_ANOMALY_EVENT_TYPES.has(eventType));
-
   if (contentMode === "redacted") {
-    if (!(ctxIsValidMarker || respIsValidMarker || anyDeclaredValid) && !isNameTreatedEvent) {
+    // Name-treated events with no call content protect names in extensions
+    // (validated by verifier-manifest.ts), so they need no call marker.
+    if (
+      !(ctxIsValidMarker || respIsValidMarker || anyDeclaredValid) &&
+      !isProtectedNameEventWithoutCallContent(receipt)
+    ) {
       errors.push(
         "REDACTION_CLAIM_WITHOUT_MARKER: content_mode='redacted' is claimed " +
           "but neither inputs.context nor outputs.response contains a valid " +
@@ -622,25 +755,23 @@ export function checkGatewayRedactionMarkersCorrect(receipt: Record<string, unkn
         errors.push(
           `REDACTION_CLAIM_WITHOUT_MARKER: redacted_fields entry '${d.path}' ` +
             "is not a known redactable slot (inputs.context, outputs.response, " +
-            "inputs.args, outputs.content)",
+            "inputs.args, outputs.content, inputs.query)",
         );
       } else if (!d.validMarker) {
         errors.push(
           `REDACTION_CLAIM_WITHOUT_MARKER: redacted_fields declares '${d.path}' ` +
-            "but it does not hold a valid spec section 2.11.1 marker",
+            "but it does not hold a valid (exact two-field) spec section 2.11.1 marker",
         );
       }
     }
     if (ctxIsMarkerAttempt && !ctxIsValidMarker) {
       errors.push(
-        "REDACTION_CLAIM_WITHOUT_MARKER: inputs.context marker is malformed " +
-          "(missing or invalid original_hash; expected 64-char lowercase hex)",
+        `REDACTION_CLAIM_WITHOUT_MARKER: inputs.context marker is ${MARKER_MALFORMED_DETAIL}`,
       );
     }
     if (respIsMarkerAttempt && !respIsValidMarker) {
       errors.push(
-        "REDACTION_CLAIM_WITHOUT_MARKER: outputs.response marker is malformed " +
-          "(missing or invalid original_hash; expected 64-char lowercase hex)",
+        `REDACTION_CLAIM_WITHOUT_MARKER: outputs.response marker is ${MARKER_MALFORMED_DETAIL}`,
       );
     }
   } else if (contentMode === "full") {
@@ -726,10 +857,12 @@ export function verifyReceipt(
   }
 
   // 2. Signature verification
+  let signatureVerified = false;
   if (publicKey) {
     checksPerformed.push("signature");
     const sigErrors = checkSignature(receipt, publicKey);
     allErrors.push(...sigErrors);
+    signatureVerified = sigErrors.length === 0;
   } else if (receipt.receipt_signature) {
     warnings.push("Signature present but no public key provided for verification");
   }
@@ -747,6 +880,14 @@ export function verifyReceipt(
   if (!hashesOnly.stripped) {
     const hashErrors = checkContentHashes(receipt);
     allErrors.push(...hashErrors);
+  }
+  // hashes_only omission attribution: fingerprint-bound declaration, or a
+  // verified trusted signature for legacy receipts. Skipped when the
+  // hashes_only shape check already failed (Python returns early there).
+  if (hashesOnly.errors.length === 0) {
+    const attribution = checkHashesOnlyAttribution(receipt, hashesOnly.stripped, signatureVerified);
+    allErrors.push(...attribution.errors);
+    warnings.push(...attribution.warnings);
   }
   allErrors.push(...checkGatewayRedactionMarkersCorrect(receipt)); // SAN-516 PR 3 of 3
 
@@ -802,9 +943,17 @@ export function verifyReceiptSet(
     const rid = String(receipt.receipt_id ?? "unknown");
     const et = receipt.event_type as string | undefined;
     if (et && VALID_ANOMALY_EVENT_TYPES.has(et)) {
-      const crossChecks = verifyInvocationAnomalyReceipt(receipt, receipts);
+      // Only checks 11/12 depend on the set; the per-receipt checks (event
+      // type, redaction_markers_correct) were already counted by verifyReceipt
+      // and must not be counted twice. Mirrors Python verify_receipt_set.
+      const crossChecks = verifyInvocationAnomalyReceipt(receipt, receipts).filter((c) =>
+        CROSS_RECEIPT_CHECK_NAMES.has(c.name),
+      );
       const result = results[rid];
-      result.checks = crossChecks;
+      result.checks = [
+        ...(result.checks ?? []).filter((c) => !CROSS_RECEIPT_CHECK_NAMES.has(c.name)),
+        ...crossChecks,
+      ];
       // Re-derive errors/warnings from cross-receipt checks (replaces single-receipt WARNs)
       // Remove single-receipt WARN messages for the two cross-receipt checks
       result.warnings = result.warnings.filter(

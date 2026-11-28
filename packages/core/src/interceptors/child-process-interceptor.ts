@@ -868,10 +868,13 @@ function _emitCliInvocationAnomaly(binary: string): void {
   }
   const opts = _state.options!;
   const correlationId = `anomaly-cli-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  // Spec 2.22.5: inputs.query carries the same treated name as
+  // attempted_command (cleartext only under full / unset contentMode).
+  const treatedCommand = redactAttemptedField(binary, opts.contentMode);
 
   const receipt = generateReceipt({
     correlation_id: correlationId,
-    inputs: { query: `subprocess name=${binary}` },
+    inputs: { query: `subprocess name=${treatedCommand}` },
     outputs: { content: null },
     checks: [],
     enforcement: {
@@ -885,7 +888,7 @@ function _emitCliInvocationAnomaly(binary: string): void {
     invariantsScope: "authority_only",
     extensions: {
       "com.sanna.anomaly": {
-        attempted_command: redactAttemptedField(binary, opts.contentMode),
+        attempted_command: treatedCommand,
         suppression_basis: "session_manifest",
       },
     },

@@ -756,10 +756,13 @@ function _emitHttpInvocationAnomaly(endpointPattern: string): void {
   }
   const opts = _state.options!;
   const correlationId = `anomaly-http-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  // Spec 2.22.5: inputs.query carries the same treated name as
+  // attempted_endpoint (cleartext only under full / unset contentMode).
+  const treatedEndpoint = redactAttemptedField(endpointPattern, opts.contentMode);
 
   const receipt = generateReceipt({
     correlation_id: correlationId,
-    inputs: { query: `api endpoint=${endpointPattern}` },
+    inputs: { query: `api endpoint=${treatedEndpoint}` },
     outputs: { content: null },
     checks: [],
     enforcement: {
@@ -773,7 +776,7 @@ function _emitHttpInvocationAnomaly(endpointPattern: string): void {
     invariantsScope: "authority_only",
     extensions: {
       "com.sanna.anomaly": {
-        attempted_endpoint: redactAttemptedField(endpointPattern, opts.contentMode),
+        attempted_endpoint: treatedEndpoint,
         suppression_basis: "session_manifest",
       },
     },
