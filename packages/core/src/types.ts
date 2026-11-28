@@ -426,6 +426,14 @@ export interface VerificationResult {
    * TypeScript receipts). Set by verifyReceipt.
    */
   canonical_profile?: "utf8_key_order" | "legacy_utf16_key_order";
+  /**
+   * The same errors as `errors`, grouped by the checks_performed entry that
+   * produced them ("schema", "signature", "fingerprint", "content_hashes",
+   * "status_consistency", "timestamp", "manifest_checks"). Every entry of
+   * `errors` appears in exactly one group; a performed check with no errors
+   * has an empty list. Set by verifyReceipt.
+   */
+  errors_by_check?: Record<string, string[]>;
 }
 
 // ── Store types ─────────────────────────────────────────────────────
@@ -482,12 +490,150 @@ export interface BundleCheck {
   detail: string;
 }
 
+/**
+ * Primary classification of bundle step 5 (receipt-to-constitution linkage),
+ * matching the Python SDK. Offline results are also reported field by field
+ * in BundleRevisionLinkage.
+ *  - revision_verified: the receipt declares runtime verification
+ *    (signature_verified true, or absent), the bundled constitution's constitution_sig_v2 author
+ *    signature verified, the receipt signature verified, and the receipt's
+ *    authenticated constitution_ref carries exactly that author signature
+ *    (and agrees with every other revision field it declares). Only v2 can
+ *    yield this: v1 author signatures omit part of the governed content.
+ *  - policy_hash_only: the narrow policy_hash matches, but the receipt does not
+ *    identify an exact v2 revision: it carries no author signature value
+ *    (historical receipt), or the matching signature is a historical
+ *    constitution_sig_v1 signature (and runtime is not declared unchecked).
+ *  - unchecked: no contradiction, and either the receipt explicitly declares
+ *    that runtime author-signature verification did not happen
+ *    (signature_verified false/null/"no_signature"; the step still passes
+ *    when the offline checks succeed), or it carries an author signature
+ *    value but the constitution or receipt signature did not verify offline
+ *    (the step fails).
+ *  - mismatch: policy_hash or a declared field contradicts the bundled
+ *    constitution, or the receipt has no constitution_ref.
+ */
+export type BundleProvenanceLinkage = "revision_verified" | "policy_hash_only" | "unchecked" | "mismatch";
+
+/**
+ * What the receipt itself claims about runtime author-signature verification
+ * (constitution_ref.signature_verified), never re-executed here:
+ *  - verified: recorded true.
+ *  - unchecked: recorded null (no author key was available), false (Python
+ *    emits false when no author key was configured) or "no_signature".
+ *  - not_declared: the field is absent (historical receipts).
+ */
+export type BundleRuntimeSignatureVerification = "verified" | "unchecked" | "not_declared";
+
+/** Step 5 evidence. Field names follow the Python SDK's revision_linkage object. */
+export interface BundleRevisionLinkage {
+  classification: BundleProvenanceLinkage;
+  /**
+   * The receipt's constitution_ref carries a nonblank author signature value
+   * that names this constitution's constitution_sig_v2 revision without any
+   * contradiction, and that author signature verified offline. Forced false
+   * for a contradicting reference or an unauthenticated author signature.
+   */
+  exact_revision_reference: boolean;
+  /** The bundled constitution's author signature verified offline under a bundled key. */
+  author_signature_verified: boolean;
+  /** The receipt signature verified offline under a bundled key. */
+  receipt_signature_verified: boolean;
+  /** Computed key_id of the bundled key that verified the author signature, or null. */
+  author_key_id: string | null;
+  runtime_signature_verification: BundleRuntimeSignatureVerification;
+  /**
+   * TS-specific: whether the author signature value carried by the receipt
+   * equals the bundled constitution's (true/false), or null when the receipt
+   * carries none. True for a historical v1 reference that matches.
+   */
+  author_signature_matches: boolean | null;
+  /** TS-specific: scheme of the bundled constitution's author signature, or null when unsigned. */
+  author_signature_scheme: string | null;
+}
+
+/**
+ * Binding of the current embedded approval record's content_hash:
+ *  - exact_revision: SHA-256 of Sanna Canonical JSON of
+ *    {binding: "sanna.constitution.approval.revision.v1", revision} where
+ *    revision is the v2 signable form with the author signature value
+ *    restored (the Python embedded exact-revision format).
+ *  - legacy_core_policy: the narrow policy hash (historical format; it does
+ *    not identify an exact author-signed revision and is not accepted).
+ *  - unbound: neither.
+ *  - null: no well-formed current record to evaluate.
+ */
+export type BundleApprovalScope = "exact_revision" | "legacy_core_policy" | "unbound" | null;
+
+/**
+ * Authentication of the current record's approval_signature against the
+ * bundled public keys (Python approver_authentication):
+ *  - verified: some bundled Ed25519 key verifies it (every key is tried; one
+ *    shared with the author or receipt signer counts).
+ *  - unavailable: the record carries no signature, or no key verifies and the
+ *    bundle supplies no key beyond the verified author/receipt keys (the
+ *    approver key is missing).
+ *  - failed: the signature encoding is evidently malformed, or an additional
+ *    candidate key was supplied and no bundled key verifies it.
+ *  - not_evaluated: no well-formed current record.
+ */
+export type BundleApproverAuthentication = "verified" | "unavailable" | "failed" | "not_evaluated";
+
+/** Signing roles an approver key also holds in this bundle. */
+export type BundleSharedKeyRole = "constitution_author" | "receipt_signer";
+
+/**
+ * Step 7 evidence for the constitution's embedded `approval` block (current
+ * = last record). Field names follow the Python SDK's approval_evidence.
+ * Trust anchors are flat key sets: they establish key membership only, so
+ * nothing here claims that distinct keys belong to distinct identities.
+ */
+export interface BundleApprovalEvidence {
+  /** Current record status as written; null when there is no record. */
+  status: string | null;
+  scope: BundleApprovalScope;
+  approver_authentication: BundleApproverAuthentication;
+  /** Computed key_id of the bundled key that verified the approval signature, or null. */
+  approver_key_id: string | null;
+  /** Roles whose actual verified key equals the approver key. */
+  shared_key_roles: BundleSharedKeyRole[];
+  /**
+   * true only when the approver, author and receipt keys were all verified
+   * and the approver key differs from both; false when shared; null otherwise.
+   */
+  approver_key_distinct: boolean | null;
+  /**
+   * true exactly when the exact approval verified (evaluated the same way in
+   * strict and lenient mode) AND the supplied flat trust set contains both
+   * the verified author key and the actual approver key; false for any
+   * present approval evidence the anchor does not establish (no anchor,
+   * unverified, not approved, not exact, malformed); null when there is no
+   * approval record.
+   */
+  approval_trust_anchored: boolean | null;
+  /** TS-specific: the record's approver_id label (a label, not a key). */
+  approver_id: string | null;
+  /** TS-specific: number of records in the chain (only the last is evaluated). */
+  record_count: number;
+  /**
+   * TS-specific diagnostic: whether receipt constitution_ref.constitution_approval
+   * (a historical runtime observation) equals the current record; null when
+   * absent. Never affects the verdict: a receipt may record "unapproved"
+   * before the same revision was subsequently approved.
+   */
+  receipt_record_agrees: boolean | null;
+}
+
 export interface BundleVerificationResult {
   valid: boolean;
   checks: BundleCheck[];
   receipt_summary: Record<string, unknown> | null;
   errors: string[];
   trust_anchored: boolean;
+  /** Step 5 evidence; absent when verification stopped before step 5. */
+  revision_linkage?: BundleRevisionLinkage;
+  /** Step 7 evidence; absent when verification stopped before step 7. */
+  approval_evidence?: BundleApprovalEvidence;
 }
 
 export interface CreateBundleOptions {

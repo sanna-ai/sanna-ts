@@ -1032,11 +1032,16 @@ export function verifyReceipt(
   const allErrors: string[] = [];
   const warnings: string[] = [];
   const checksPerformed: string[] = [];
+  const errorsByCheck: Record<string, string[]> = {};
+  const record = (check: string, errs: readonly string[]) => {
+    (errorsByCheck[check] ??= []).push(...errs);
+    allErrors.push(...errs);
+  };
 
   // 1. Schema validation
   checksPerformed.push("schema");
   const schemaErrors = checkSchema(receipt);
-  allErrors.push(...schemaErrors);
+  record("schema", schemaErrors);
 
   // Legacy warning for pre-v1.3 receipts missing new fields. Mirrors Python verify.py:927-940.
   const cvStr = String(receipt.checks_version ?? "");
@@ -1086,7 +1091,7 @@ export function verifyReceipt(
   if (publicKey) {
     checksPerformed.push("signature");
     const sigErrors = evidence.signatureErrors ?? [];
-    allErrors.push(...sigErrors);
+    record("signature", sigErrors);
     signatureVerified = sigErrors.length === 0;
   } else if (receipt.receipt_signature) {
     warnings.push("Signature present but no public key provided for verification");
@@ -1094,14 +1099,14 @@ export function verifyReceipt(
 
   // 3. Fingerprint recalculation
   checksPerformed.push("fingerprint");
-  allErrors.push(...evidence.fingerprintErrors);
+  record("fingerprint", evidence.fingerprintErrors);
 
   // 4. Content hash verification
   checksPerformed.push("content_hashes");
-  allErrors.push(...hashesOnly.errors);
+  record("content_hashes", hashesOnly.errors);
   warnings.push(...hashesOnly.warnings);
   if (!hashesOnly.stripped) {
-    allErrors.push(...evidence.contentHashErrors);
+    record("content_hashes", evidence.contentHashErrors);
   }
   if (evidence.profile === LEGACY_RECEIPT_CANONICAL_PROFILE) {
     warnings.push(
@@ -1117,10 +1122,10 @@ export function verifyReceipt(
   // hashes_only shape check already failed (Python returns early there).
   if (hashesOnly.errors.length === 0) {
     const attribution = checkHashesOnlyAttribution(receipt, hashesOnly.stripped, signatureVerified);
-    allErrors.push(...attribution.errors);
+    record("content_hashes", attribution.errors);
     warnings.push(...attribution.warnings);
   }
-  allErrors.push(...checkGatewayRedactionMarkersCorrect(receipt)); // SAN-516 PR 3 of 3
+  record("content_hashes", checkGatewayRedactionMarkersCorrect(receipt)); // SAN-516 PR 3 of 3
 
   // Gateway Receipt Triad input/action commitment (spec §7.2), under the
   // same profile as the rest of the evidence.
@@ -1132,12 +1137,12 @@ export function verifyReceipt(
   // 5. Status/count consistency
   checksPerformed.push("status_consistency");
   const statusErrors = checkStatusConsistency(receipt);
-  allErrors.push(...statusErrors);
+  record("status_consistency", statusErrors);
 
   // 6. Timestamp sanity
   checksPerformed.push("timestamp");
   const tsErrors = checkTimestamp(receipt);
-  allErrors.push(...tsErrors);
+  record("timestamp", tsErrors);
 
   // SAN-358: manifest/anomaly semantic checks
   const eventType = receipt.event_type as string | undefined;
@@ -1145,15 +1150,17 @@ export function verifyReceipt(
   if (eventType === "session_manifest") {
     checksPerformed.push("manifest_checks");
     manifestChecks = verifySessionManifestReceipt(receipt);
+    record("manifest_checks", []);
     for (const chk of manifestChecks) {
-      if (chk.status === "FAIL") allErrors.push(chk.message);
+      if (chk.status === "FAIL") record("manifest_checks", [chk.message]);
       else if (chk.status === "WARN") warnings.push(chk.message);
     }
   } else if (eventType && VALID_ANOMALY_EVENT_TYPES.has(eventType)) {
     checksPerformed.push("manifest_checks");
     manifestChecks = verifyInvocationAnomalyReceipt(receipt, null);
+    record("manifest_checks", []);
     for (const chk of manifestChecks) {
-      if (chk.status === "FAIL") allErrors.push(chk.message);
+      if (chk.status === "FAIL") record("manifest_checks", [chk.message]);
       else if (chk.status === "WARN") warnings.push(chk.message);
     }
   }
@@ -1165,6 +1172,7 @@ export function verifyReceipt(
     checks_performed: checksPerformed,
     checks: manifestChecks,
     canonical_profile: evidence.profile,
+    errors_by_check: errorsByCheck,
   };
 }
 

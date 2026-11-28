@@ -81,6 +81,9 @@ export async function runBundleVerify(
       checks: result.checks,
       receipt_summary: result.receipt_summary,
       errors: result.errors,
+      // Structured step 5 / step 7 evidence (null when verification stopped earlier).
+      revision_linkage: result.revision_linkage ?? null,
+      approval_evidence: result.approval_evidence ?? null,
     };
     console.log(JSON.stringify(output, null, 2));
     if (!result.valid) process.exitCode = 1;
