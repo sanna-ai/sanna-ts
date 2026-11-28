@@ -924,7 +924,7 @@ import {
 import type { Manifest, McpSurface, CliSurface, HttpSurface, Surfaces } from "@sanna-ai/core";
 ```
 
-`generateManifest` produces the `com.sanna.manifest` extension payload embedded in `session_manifest` receipts. `getSuppressedPatterns` returns the set of commands/endpoints that the constitution forbids on a given surface. Used internally by the interceptors; available for custom integrations.
+`generateManifest` produces the `com.sanna.manifest` extension payload embedded in `session_manifest` receipts. `getSuppressedPatterns` returns the raw names of suppressed rules on a surface: URL patterns for `"http"`, and for `"cli"` the bare `binary` of every suppressed rule. For `"cli"` this is coarser than the manifest. An executable with both allowed and suppressed argv rules is returned even though some of its invocations are allowed, and the manifest lists such rules as per-rule selectors (`echo/1`, or index-only `/1` for names outside `[A-Za-z0-9._~-]`; protocol §2.20.4), not as the bare name. Do not match its result against manifest lists. The HTTP interceptor uses it; the CLI interceptor keys anomalies on the evaluator's matched rule instead. Available for custom integrations.
 
 ---
 

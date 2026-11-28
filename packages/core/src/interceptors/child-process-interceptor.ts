@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import type { ReceiptSink, Constitution } from "../types.js";
 import { hashObj, hashContent, EMPTY_HASH } from "../hashing.js";
 import { generateReceipt } from "../receipt.js";
-import { getSuppressedPatterns } from "../manifest.js";
+import { suppressedCliRuleSelectors } from "../manifest.js";
 import { evaluateCliAuthority, checkCliInvariants } from "./cli-authority.js";
 import { redactAttemptedField } from "../anomaly.js";
 import type { RedactionConfig } from "../redaction.js";
@@ -46,7 +46,8 @@ interface InterceptorState {
   options: PatchOptions | null;
   inIntercept: boolean;
   manifestFullFingerprint: string | null;
-  suppressedPatterns: Set<string>;
+  /** Raw selectors of suppressed rules keyed by cli_permissions.commands position. */
+  suppressedSelectors: Map<number, string>;
   signing: ReceiptSigning;
 }
 
@@ -60,7 +61,7 @@ const _state: InterceptorState = {
   options: null,
   inIntercept: false,
   manifestFullFingerprint: null,
-  suppressedPatterns: new Set(),
+  suppressedSelectors: new Map(),
   signing: null,
 };
 
@@ -269,7 +270,12 @@ function evaluate(binary: string, argv: string[], justification: string | undefi
   const contextLimitation = justification ? "cli_execution" : "cli_no_justification";
   const eventType = determineEventType(decision);
 
-  return { inputHash, reasoningHash, decision, reason, ruleId: authDecision.rule_id, contextLimitation, eventType };
+  return {
+    inputHash, reasoningHash, decision, reason, ruleId: authDecision.rule_id,
+    // First-matching rule position (absent on mode default); anomaly key.
+    commandIndex: authDecision.command_index,
+    contextLimitation, eventType,
+  };
 }
 
 // ── Patched functions ────────────────────────────────────────────────
@@ -313,7 +319,7 @@ function patchedExecSync(command: string | Buffer, options?: Record<string, unkn
     const ev = evaluate(binary, argv, justification, cwd, envKeys);
 
     if (!shouldExecute(ev.decision)) {
-      if (!_checkAndEmitCliAnomaly(binary)) {
+      if (!_checkAndEmitCliAnomaly(ev.commandIndex)) {
         const actionHash = computeActionHash(null, "", "");
         emitReceipt({ binary, argv, ...ev, actionHash, exitCode: null, halted: true });
       }
@@ -370,7 +376,7 @@ function patchedSpawnSync(
     const ev = evaluate(binary, actualArgs, justification, cwd, envKeys);
 
     if (!shouldExecute(ev.decision)) {
-      if (!_checkAndEmitCliAnomaly(binary)) {
+      if (!_checkAndEmitCliAnomaly(ev.commandIndex)) {
         const actionHash = computeActionHash(null, "", "");
         emitReceipt({ binary, argv: actualArgs, ...ev, actionHash, exitCode: null, halted: true });
       }
@@ -443,7 +449,7 @@ function patchedExec(
     const ev = evaluate(binary, argv, justification, cwd, envKeys);
 
     if (!shouldExecute(ev.decision)) {
-      if (!_checkAndEmitCliAnomaly(binary)) {
+      if (!_checkAndEmitCliAnomaly(ev.commandIndex)) {
         const actionHash = computeActionHash(null, "", "");
         emitReceipt({ binary, argv, ...ev, actionHash, exitCode: null, halted: true });
       }
@@ -514,7 +520,7 @@ function patchedExecFileSync(
     const ev = evaluate(binary, actualArgs, justification, cwd, envKeys);
 
     if (!shouldExecute(ev.decision)) {
-      if (!_checkAndEmitCliAnomaly(binary)) {
+      if (!_checkAndEmitCliAnomaly(ev.commandIndex)) {
         const actionHash = computeActionHash(null, "", "");
         emitReceipt({ binary, argv: actualArgs, ...ev, actionHash, exitCode: null, halted: true });
       }
@@ -578,7 +584,7 @@ function patchedExecFile(
     const ev = evaluate(binary, actualArgs, justification, cwd, envKeys);
 
     if (!shouldExecute(ev.decision)) {
-      if (!_checkAndEmitCliAnomaly(binary)) {
+      if (!_checkAndEmitCliAnomaly(ev.commandIndex)) {
         const actionHash = computeActionHash(null, "", "");
         emitReceipt({ binary, argv: actualArgs, ...ev, actionHash, exitCode: null, halted: true });
       }
@@ -648,7 +654,7 @@ function patchedSpawn(
     const ev = evaluate(binary, actualArgs, justification, cwd, envKeys);
 
     if (!shouldExecute(ev.decision)) {
-      if (!_checkAndEmitCliAnomaly(binary)) {
+      if (!_checkAndEmitCliAnomaly(ev.commandIndex)) {
         const actionHash = computeActionHash(null, "", "");
         emitReceipt({ binary, argv: actualArgs, ...ev, actionHash, exitCode: null, halted: true });
       }
@@ -701,7 +707,7 @@ function patchedFork(
     const ev = evaluate(binary, forkArgs, justification, cwd, envKeys);
 
     if (!shouldExecute(ev.decision)) {
-      if (!_checkAndEmitCliAnomaly(binary)) {
+      if (!_checkAndEmitCliAnomaly(ev.commandIndex)) {
         const actionHash = computeActionHash(null, "", "");
         emitReceipt({ binary, argv: forkArgs, ...ev, actionHash, exitCode: null, halted: true });
       }
@@ -755,8 +761,10 @@ async function _startChildProcessInterceptor(options: PatchOptions): Promise<voi
   // SAN-397 / SAN-487: anomaly tracking only against an accepted manifest;
   // enforcement state is sourced from the constitution, not the (possibly
   // content-mode-treated) manifest extension.
+  // Selectors come from the same derivation generateManifest used for the
+  // cli surface of that manifest (spec Section 2.20.4).
   _state.manifestFullFingerprint = manifestFingerprint;
-  _state.suppressedPatterns = manifestFingerprint ? getSuppressedPatterns(constitution, "cli") : new Set();
+  _state.suppressedSelectors = manifestFingerprint ? suppressedCliRuleSelectors(constitution) : new Map();
 
   const cp = _require("node:child_process");
 
@@ -799,13 +807,18 @@ export function unpatchChildProcess(): void {
   _state.inIntercept = false;
   _state.active = false;
   _state.manifestFullFingerprint = null;
-  _state.suppressedPatterns = new Set();
+  _state.suppressedSelectors = new Map();
   _state.signing = null;
 }
 
 // ── SAN-397: CLI anomaly emission ────────────────────────────────────
 
-function _emitCliInvocationAnomaly(binary: string): void {
+/**
+ * `selector` is the parent manifest's selector for the matched suppressed
+ * rule (spec Section 2.20.4), derived from policy only; runtime argv is never
+ * part of the evidence.
+ */
+function _emitCliInvocationAnomaly(selector: string): void {
   if (_agentSessionId === null) {
     _agentSessionId = randomUUID();
   }
@@ -813,7 +826,8 @@ function _emitCliInvocationAnomaly(binary: string): void {
   const correlationId = `anomaly-cli-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
   // Spec 2.22.5: inputs.query carries the same treated name as
   // attempted_command (cleartext only under full / unset contentMode).
-  const treatedCommand = redactAttemptedField(binary, opts.contentMode);
+  // The treatment matches the manifest list entry for the same selector.
+  const treatedCommand = redactAttemptedField(selector, opts.contentMode);
 
   const receipt = generateReceipt({
     correlation_id: correlationId,
@@ -845,13 +859,20 @@ function _emitCliInvocationAnomaly(binary: string): void {
   void persistReceipt(_state.sink!, receipt, _state.signing, `${LOG_LABEL} (cli_invocation_anomaly)`);
 }
 
-function _checkAndEmitCliAnomaly(binary: string): boolean {
+/**
+ * Keyed on the evaluator's first-matching rule, not the bare executable: a
+ * block from the strict default, an invariant over a delivered rule, or a
+ * delivered must_escalate rule is not a manifest-declared suppression even
+ * when another rule for the same executable is suppressed.
+ */
+function _checkAndEmitCliAnomaly(commandIndex: number | undefined): boolean {
+  const selector = commandIndex === undefined ? undefined : _state.suppressedSelectors.get(commandIndex);
   if (
     _state.constitution?.authority_boundaries?.anomaly_tracking?.cli &&
-    _state.suppressedPatterns.has(binary) &&
+    selector !== undefined &&
     _state.manifestFullFingerprint
   ) {
-    _emitCliInvocationAnomaly(binary);
+    _emitCliInvocationAnomaly(selector);
     return true;
   }
   return false;

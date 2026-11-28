@@ -230,6 +230,12 @@ export interface CliAuthorityDecision {
   reason: string;
   rule_id?: string;
   escalation_target?: string;
+  /**
+   * Position in cli_permissions.commands of the first-matching rule whose
+   * authority produced this decision; absent for mode defaults (no rule
+   * matched). Session manifest selectors key on it (spec Section 2.20.4).
+   */
+  command_index?: number;
 }
 
 // ── API Permissions types ────────────────────────────────────────────

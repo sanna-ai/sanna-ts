@@ -25,7 +25,7 @@ export function evaluateCliAuthority(
 
   const argvStr = argv.join(" ");
 
-  for (const cmd of cliPerms.commands) {
+  for (const [index, cmd] of cliPerms.commands.entries()) {
     // Binary match: exact, case-sensitive
     if (cmd.binary !== binary) continue;
 
@@ -37,6 +37,7 @@ export function evaluateCliAuthority(
           decision: "halt",
           reason: `Binary '${binary}' matches cannot_execute rule: ${cmd.id}`,
           rule_id: cmd.id,
+          command_index: index,
         };
       } else if (cmd.authority === "must_escalate") {
         return {
@@ -44,12 +45,14 @@ export function evaluateCliAuthority(
           reason: `Binary '${binary}' matches must_escalate rule: ${cmd.id}`,
           rule_id: cmd.id,
           escalation_target: cmd.escalation_target,
+          command_index: index,
         };
       } else {
         return {
           decision: "allow",
           reason: `Binary '${binary}' matches can_execute rule: ${cmd.id}`,
           rule_id: cmd.id,
+          command_index: index,
         };
       }
     }
