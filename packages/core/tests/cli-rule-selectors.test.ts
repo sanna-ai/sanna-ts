@@ -13,6 +13,7 @@
 
 import { describe, it, expect, afterEach, beforeEach } from "vitest";
 import { createRequire } from "node:module";
+import { generateKeyPairSync } from "node:crypto";
 import * as path from "node:path";
 import * as fs from "node:fs";
 
@@ -22,6 +23,7 @@ import { parseConstitution } from "../src/constitution.js";
 import { hashContent } from "../src/hashing.js";
 import { cliRuleSelectors, generateManifest, suppressedCliRuleSelectors } from "../src/manifest.js";
 import { verifyInvocationAnomalyReceipt, verifySessionManifestReceipt } from "../src/verifier-manifest.js";
+import { verifyReceipt } from "../src/verifier.js";
 import type { CliCommand, Constitution, Receipt, ReceiptSink, SinkResult } from "../src/types.js";
 
 const require_ = createRequire(import.meta.url);
@@ -620,4 +622,117 @@ describe("patchChildProcess — CLI rule selectors", () => {
       expect(sink.of("cli_invocation_anomaly")).toHaveLength(0);
     });
   });
+});
+
+// ── Omitted cli_permissions under an activated CLI interceptor ───────
+//
+// The evaluator allows every invocation when the block is omitted, so the
+// active interceptor's manifest describes that permissive default exactly as
+// a declared empty permissive block (never as a declared empty strict one).
+// Generic generateManifest callers keep omitting the undeclared surface.
+
+function withoutCliBlock(): Constitution {
+  const dict = constitutionDict([]);
+  delete dict.cli_permissions;
+  return parseConstitution(dict);
+}
+
+const NO_CLI_YAML = `
+sanna_constitution: "0.1.0"
+identity:
+  agent_name: cli-selector-no-cli-agent
+  domain: testing
+  description: Policy without a cli_permissions block
+provenance:
+  authored_by: test-author
+  approved_by:
+    - test-approver
+  approval_date: "2026-11-28"
+  approval_method: manual
+boundaries:
+  - id: B001
+    description: Test boundary
+    category: scope
+    severity: info
+authority_boundaries:
+  cannot_execute:
+    - delete_database
+  must_escalate: []
+  can_execute:
+    - query_database
+`;
+
+describe("omitted cli_permissions with an activated CLI interceptor", () => {
+  for (const contentMode of [undefined, "redacted", "hashes_only"] as const) {
+    const label = contentMode ?? "full";
+
+    it(`${label}: implicit block reads as declared empty permissive, not strict`, () => {
+      const implicit = withoutCliBlock();
+      expect(implicit.cli_permissions).toBeNull();
+      expect(evaluateCliAuthority("anything", [], implicit).decision).toBe("allow");
+      const cli = (cons: Constitution, active?: boolean) =>
+        generateManifest(cons, undefined, ["cli"], contentMode,
+          active === undefined ? undefined : { cliInterceptorActive: active }).surfaces.cli;
+
+      // Generic callers: unrequested default output unchanged.
+      expect(cli(implicit)).toBeUndefined();
+      expect(cli(implicit, false)).toBeUndefined();
+      expect(generateManifest(implicit, undefined, undefined, contentMode).surfaces).toEqual({});
+
+      const active = cli(implicit, true)!;
+      const permissive = cli(parseConstitution(constitutionDict([], "permissive")))!;
+      const strict = cli(parseConstitution(constitutionDict([], "strict")))!;
+      expect(active).toEqual(permissive);
+      expect(strict.mode).toBe("strict");
+      expect(active).not.toEqual(strict);
+      // Same reason / aggregation treatment as the declared block: redacted
+      // drops suppression_reasons and adds no aggregate for nothing suppressed.
+      expect(active).toEqual(contentMode === "redacted"
+        ? { patterns_delivered: [], patterns_suppressed: [], mode: "permissive" }
+        : { patterns_delivered: [], patterns_suppressed: [], suppression_reasons: {}, mode: "permissive" });
+      expect(Object.keys(active).sort()).toEqual(Object.keys(permissive).sort());
+
+      // A declared block is unaffected by the activation signal.
+      for (const declared of ["strict", "permissive"]) {
+        const cons = parseConstitution(constitutionDict([], declared));
+        expect(cli(cons, true)).toEqual(cli(cons));
+      }
+      // The signal never adds a surface the caller filtered out.
+      expect(generateManifest(implicit, undefined, ["http"], contentMode, { cliInterceptorActive: true }).surfaces)
+        .toEqual({});
+
+      const receipt = manifestReceipt(active as unknown as Record<string, unknown>);
+      if (contentMode !== undefined) receipt.content_mode = contentMode;
+      expect(verifySessionManifestReceipt(receipt).filter((c) => c.status === "FAIL")).toEqual([]);
+    });
+
+    it(`${label}: patchChildProcess stores a signed, strictly valid manifest`, async () => {
+      const constitutionPath = path.join(tempDir, "no-cli.yaml");
+      fs.writeFileSync(constitutionPath, NO_CLI_YAML);
+      const original = fs.readFileSync(constitutionPath);
+      const pair = generateKeyPairSync("ed25519");
+      const signingKey = Buffer.from(pair.privateKey.export({ type: "pkcs8", format: "pem" }) as string);
+      const sink = new TestSink();
+      await patchChildProcess({ constitutionPath, sink, agentId: "test-agent", contentMode, signingKey });
+      SYNC_ENTRY_POINTS.execFileSync([ARG_TOKEN]);
+
+      const [manifest] = sink.of("session_manifest");
+      expect(manifest.status).toBe("PASS");
+      expect(manifest.enforcement_surface).toBe("cli_interceptor");
+      const surfaces = (manifest.extensions as Record<string, any>)["com.sanna.manifest"].surfaces;
+      const declaredPermissive = generateManifest(
+        parseConstitution(constitutionDict([], "permissive")), undefined, ["cli"], contentMode,
+      ).surfaces.cli;
+      expect(surfaces).toEqual({ cli: declaredPermissive });
+      expect(verifySessionManifestReceipt(manifest).filter((c) => c.status === "FAIL")).toEqual([]);
+      // Independent receipt signer; the loaded policy is still the reference.
+      expect(verifyReceipt(manifest, pair.publicKey).errors).toEqual([]);
+      expect(verifyReceipt(manifest, generateKeyPairSync("ed25519").publicKey).valid).toBe(false);
+      expect((manifest.constitution_ref as Record<string, unknown>).policy_hash).toMatch(/^[0-9a-f]{64}$/);
+
+      expect(sink.of("cli_invocation_allowed")).toHaveLength(1);
+      expect(sink.of("cli_invocation_anomaly")).toHaveLength(0);
+      expect(fs.readFileSync(constitutionPath).equals(original)).toBe(true);
+    });
+  }
 });

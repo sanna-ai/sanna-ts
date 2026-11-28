@@ -69,11 +69,26 @@ export interface Manifest {
   surfaces: Surfaces;
 }
 
+export interface GenerateManifestOptions {
+  /**
+   * Set only by an activated CLI interceptor (enforcement_surface
+   * `cli_interceptor`). When the constitution declares no `cli_permissions`
+   * block, the evaluator allows every invocation, so the cli surface then
+   * describes that effective default: empty lists, no reasons,
+   * `mode: "permissive"` -- the same bytes (and content-mode treatment) as a
+   * declared empty permissive block. Default false: generic callers keep
+   * omitting an undeclared cli surface. No effect when the block is declared.
+   * Mirrors `cli_interceptor_active` in sanna.manifest.generate_manifest.
+   */
+  cliInterceptorActive?: boolean;
+}
+
 export function generateManifest(
   constitution: Constitution | null,
   mcpTools?: string[],
   surfaces?: Array<"mcp" | "cli" | "http">,
   contentMode?: "full" | "redacted" | "hashes_only",
+  options: GenerateManifestOptions = {},
 ): Manifest {
   const surfacesDict: Partial<Record<"mcp" | "cli" | "http", Record<string, unknown>>> = {};
 
@@ -81,7 +96,7 @@ export function generateManifest(
     surfacesDict.mcp = _generateMcpSurface(constitution, mcpTools) as unknown as Record<string, unknown>;
   }
 
-  if (constitution !== null && constitution.cli_permissions !== null) {
+  if (constitution !== null && (constitution.cli_permissions !== null || options.cliInterceptorActive === true)) {
     surfacesDict.cli = _generateCliSurface(constitution) as unknown as Record<string, unknown>;
   }
 
@@ -313,10 +328,6 @@ export function suppressedCliRuleSelectors(constitution: Constitution): Map<numb
 
 function _generateCliSurface(constitution: Constitution): CliSurface {
   const cp = constitution.cli_permissions;
-  if (cp === null) {
-    return { patterns_delivered: [], patterns_suppressed: [], suppression_reasons: {}, mode: "strict" };
-  }
-
   // List entries are rule selectors (spec Section 2.20.4); each is listed once.
   const delivered = new Set<string>();
   const suppressed = new Set<string>();
@@ -341,7 +352,8 @@ function _generateCliSurface(constitution: Constitution): CliSurface {
     // (including `__proto__`) is an own enumerable entry for JSON and the
     // redacted / hashes_only treatments.
     suppression_reasons: Object.fromEntries(suppressionReasons),
-    mode: cp.mode,
+    // An active interceptor without CLI declarations allows calls by default.
+    mode: cp?.mode ?? "permissive",
   };
 }
 

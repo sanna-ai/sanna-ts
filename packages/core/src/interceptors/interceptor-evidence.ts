@@ -120,7 +120,11 @@ export async function emitSessionManifest(params: {
   let manifestExt: Record<string, unknown>;
   let generated = true;
   try {
-    manifestExt = generateManifest(constitution, undefined, [short], contentMode) as unknown as Record<string, unknown>;
+    // Only the active CLI interceptor describes an undeclared cli_permissions
+    // block as its effective permissive default; HTTP is unchanged.
+    manifestExt = generateManifest(constitution, undefined, [short], contentMode, {
+      cliInterceptorActive: surface === "cli_interceptor",
+    }) as unknown as Record<string, unknown>;
   } catch (err) {
     if (enforcing) {
       throw new Error(
