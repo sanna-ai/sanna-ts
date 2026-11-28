@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 
 import { EMPTY_HASH, canonicalize, hashContent, hashObj } from "./hashing.js";
-import { sign, getKeyId, sanitizeForSigning } from "./crypto.js";
+import { sign, getKeyId, sanitizeForSigning, assertEd25519Key } from "./crypto.js";
 import type { Receipt, CheckResult, ReceiptSignature, ContentMode } from "./types.js";
 
 // ── Constants ────────────────────────────────────────────────────────
@@ -298,6 +298,9 @@ export function signReceipt(
   privateKey: KeyObject,
   signedBy: string,
 ): Record<string, unknown> {
+  // Refuse non-Ed25519 keys before deriving a key_id or stamping the
+  // receipt_sig_v1 scheme; the receipt is left untouched.
+  assertEd25519Key(privateKey, "private", "Receipt signing key");
   const keyId = getKeyId(privateKey);
 
   const sigBlock: ReceiptSignature = {

@@ -11,7 +11,7 @@ import yaml from "js-yaml";
 import type { KeyObject } from "node:crypto";
 
 import { canonicalize, hashContent, hashObj } from "./hashing.js";
-import { sign, verify, getKeyId, sanitizeForSigning } from "./crypto.js";
+import { sign, verify, getKeyId, sanitizeForSigning, assertEd25519Key, isEd25519Key } from "./crypto.js";
 import type {
   Constitution,
   Boundary,
@@ -1223,6 +1223,8 @@ export function verifyConstitutionSignature(
 ): boolean {
   const sig = constitution.provenance.signature;
   if (!sig || !sig.value) return false;
+  // Only an Ed25519 key can verify a constitution_sig_v* signature.
+  if (!isEd25519Key(publicKey)) return false;
 
   const expectedKeyId = getKeyId(publicKey);
   if (sig.key_id !== expectedKeyId) return false;
@@ -1319,6 +1321,8 @@ export function signConstitution(
   signedBy: string,
   signingVersion: number = 2,
 ): Constitution {
+  // Refuse non-Ed25519 keys before deriving a key_id or stamping a scheme.
+  assertEd25519Key(privateKey, "private", "Constitution signing key");
   const embeddedApproval = _unretainableEmbeddedApproval(constitution);
   if (embeddedApproval !== null) {
     throw new Error(

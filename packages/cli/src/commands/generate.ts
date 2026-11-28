@@ -54,7 +54,14 @@ export async function runGenerate(
   });
 
   if (options.signingKey) {
-    const privateKey = loadPrivateKey(options.signingKey);
+    let privateKey;
+    try {
+      privateKey = loadPrivateKey(options.signingKey);
+    } catch (e) {
+      console.error(`Error: Failed to load --signing-key: ${(e as Error).message}`);
+      process.exitCode = 1;
+      return;
+    }
     const signedBy = options.signedBy ?? "sanna-cli";
     signReceipt(receipt as unknown as Record<string, unknown>, privateKey, signedBy);
   }

@@ -31,7 +31,14 @@ export async function runVerifyConstitution(
   console.log(`Content hash: ${contentHash.slice(0, 16)}...`);
 
   // Verify Ed25519 signature
-  const publicKey = loadPublicKey(options.publicKey);
+  let publicKey;
+  try {
+    publicKey = loadPublicKey(options.publicKey);
+  } catch (e) {
+    console.error(`Error: Failed to load --public-key: ${(e as Error).message}`);
+    process.exitCode = 1;
+    return;
+  }
   const sig = constitution.provenance.signature;
   if (!sig || !sig.value) {
     console.error("FAILED: Constitution has no Ed25519 signature.");

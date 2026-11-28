@@ -24,7 +24,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 
 import { canonicalize, hashObj } from "./hashing.js";
-import { sign, verify, getKeyId } from "./crypto.js";
+import { sign, verify, getKeyId, assertEd25519Key, describeEd25519KeyProblem } from "./crypto.js";
 import {
   computeCanonicalSignableJson,
   verifyConstitutionSignature,
@@ -209,6 +209,10 @@ export function computeConstitutionRevision(
       "Constitution is not Ed25519-signed; sign it before requesting approval",
     );
   }
+  const authorKeyProblem = describeEd25519KeyProblem(trustedAuthorKey, "any", "Trusted author key");
+  if (authorKeyProblem !== null) {
+    throw new ConstitutionApprovalError("author_unverified", authorKeyProblem);
+  }
   if (!verifyConstitutionSignature(constitution, trustedAuthorKey)) {
     throw new ConstitutionApprovalError(
       "author_unverified",
@@ -392,9 +396,19 @@ export function isConstitutionApprovalEnvelope(raw: unknown): boolean {
 function trustedKeyMap(keys: readonly KeyObject[]): Map<string, KeyObject> {
   // Key ids are derived from the trusted key material itself, so a
   // duplicated key collapses to one entry and labels cannot be spoofed.
+  // Callers admit only Ed25519 keys (see approverKeysProblem).
   const map = new Map<string, KeyObject>();
   for (const k of keys) map.set(getKeyId(k), k);
   return map;
+}
+
+/** Why the configured trusted approver set cannot be admitted, or null. */
+function approverKeysProblem(keys: readonly KeyObject[]): string | null {
+  for (const [i, k] of keys.entries()) {
+    const problem = describeEd25519KeyProblem(k, "any", `Trusted approver key #${i + 1}`);
+    if (problem !== null) return problem;
+  }
+  return null;
 }
 
 function emptyResult(state: ConstitutionApprovalState, error: string): ConstitutionApprovalVerification {
@@ -499,6 +513,9 @@ export function verifyConstitutionApproval(
   }
 
   // 4. Approvals: distinct, trusted, validly signed over the full terms.
+  // Only Ed25519 keys are admitted to the trusted approver set.
+  const approverProblem = approverKeysProblem(trustedApproverKeys);
+  if (approverProblem !== null) return fail("invalid", approverProblem);
   const trusted = trustedKeyMap(trustedApproverKeys);
   const seen = new Set<string>();
   const counted = new Set<string>();
@@ -584,6 +601,8 @@ export function addConstitutionApproval(
   trustedApproverKeys: readonly KeyObject[],
   options: ConstitutionApprovalTimeOptions = {},
 ): ConstitutionApprovalEnvelope {
+  const signerProblem = describeEd25519KeyProblem(approverPrivateKey, "private", "Approver signing key");
+  if (signerProblem !== null) throw new ConstitutionApprovalError("not_eligible", signerProblem);
   const pre = verifyConstitutionApproval(raw, constitution, trustedAuthorKey, trustedApproverKeys, options);
   if (pre.state === "approved") {
     throw new ConstitutionApprovalError("already_approved", "Approval request has already reached its quorum");
@@ -1074,6 +1093,7 @@ export function signApproval(
     throw new Error("Cannot sign approval: request has expired");
   }
 
+  assertEd25519Key(privateKey, "private", "Approver signing key");
   const approverKeyId = getKeyId(privateKey);
 
   // Check for duplicate approvals

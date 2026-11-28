@@ -72,11 +72,16 @@ const result = verifyReceipt(receipt as unknown as Record<string, unknown>, auth
 ### Crypto
 
 - `generateKeypair(label?)` — generate Ed25519 keypair
-- `sign(data, privateKey)` — Ed25519 sign, returns base64
-- `verify(data, signature, publicKey)` — Ed25519 verify
-- `loadPrivateKey(path)` — load PKCS#8 PEM private key
-- `loadPublicKey(path)` — load SPKI PEM public key
-- `getKeyId(key)` — SHA-256 of raw 32-byte Ed25519 public key
+- `sign(data, privateKey)` — Ed25519 sign, returns base64 (throws for a non-Ed25519 key)
+- `verify(data, signature, publicKey)` — Ed25519 verify (returns `false` for a non-Ed25519 key)
+- `loadPrivateKey(path)` — load PKCS#8 PEM private key (throws unless it is Ed25519)
+- `loadPublicKey(path)` — load SPKI PEM public key (throws unless it is Ed25519)
+- `getKeyId(key)` — SHA-256 of raw 32-byte Ed25519 public key (throws for a non-Ed25519 key)
+
+All Sanna signatures are Ed25519 only. Signing APIs (`signReceipt`, `signConstitution`,
+`createIdentityClaim`, approvals) throw an actionable error for RSA/ECDSA/Ed448/X25519 keys before
+deriving a `key_id` or stamping a scheme; verification APIs keep their boolean/result contracts and
+report such keys as not verifying.
 - `exportPrivateKeyPem(key)` — export private key as PEM string
 - `exportPublicKeyPem(key)` — export public key as PEM string
 

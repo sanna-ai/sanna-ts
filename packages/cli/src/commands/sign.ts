@@ -11,7 +11,14 @@ export async function runSign(
   options: { privateKey: string; signedBy?: string; output?: string },
 ): Promise<void> {
   const constitution = loadConstitution(file);
-  const privateKey = loadPrivateKey(options.privateKey);
+  let privateKey;
+  try {
+    privateKey = loadPrivateKey(options.privateKey);
+  } catch (e) {
+    console.error(`Error: Failed to load --private-key: ${(e as Error).message}`);
+    process.exitCode = 1;
+    return;
+  }
   const signedBy = options.signedBy ?? `signer@sanna.dev`;
 
   const signed = signConstitution(constitution, privateKey, signedBy);

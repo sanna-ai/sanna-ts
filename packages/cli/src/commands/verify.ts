@@ -93,13 +93,32 @@ export async function runVerify(
   };
 
   // ── Stage 1: Receipt verification ──────────────────────────────────
-  const publicKey = options.publicKey ? loadPublicKey(options.publicKey) : undefined;
+  // A --public-key that cannot be used (e.g. a legitimate Ed448/RSA/ECDSA
+  // key) fails the signature check but does not abort: the remaining
+  // integrity, constitution and approval stages still run and the normal
+  // verification document (JSON or summary) is emitted with a nonzero exit.
+  let publicKey;
+  let publicKeyError: string | null = null;
+  try {
+    publicKey = options.publicKey ? loadPublicKey(options.publicKey) : undefined;
+  } catch (e) {
+    publicKeyError = `Failed to load --public-key: ${(e as Error).message}`;
+    console.error(`Error: ${publicKeyError}`);
+    result.checks_performed.push("signature");
+    result.errors.push(publicKeyError);
+    result.valid = false;
+  }
   const receiptResult = verifyReceipt(receipt, publicKey);
 
   result.checks_performed.push(...receiptResult.checks_performed);
   result.errors.push(...receiptResult.errors);
-  result.warnings.push(...receiptResult.warnings);
-  result.receipt_valid = receiptResult.valid;
+  result.warnings.push(
+    ...receiptResult.warnings.filter(
+      // A key was supplied but refused; "no public key provided" would mislead.
+      (w) => !(publicKeyError && w.startsWith("Signature present but no public key provided")),
+    ),
+  );
+  result.receipt_valid = !publicKeyError && receiptResult.valid;
   if (!receiptResult.valid) result.valid = false;
 
   // ── Stage 2: Strict mode enforcement ───────────────────────────────

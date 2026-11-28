@@ -12,7 +12,13 @@
 import type { KeyObject } from "node:crypto";
 
 import { computeFingerprints } from "./receipt.js";
-import { verify, getKeyId, sanitizeForSigning } from "./crypto.js";
+import {
+  verify,
+  getKeyId,
+  sanitizeForSigning,
+  isEd25519Key,
+  describeEd25519KeyProblem,
+} from "./crypto.js";
 import { canonicalize } from "./hashing.js";
 
 // Decision-enum mapping table (code primitive per SAN-356 G2).
@@ -76,6 +82,7 @@ function verifySignatureForAarm(
   try {
     const sigBlock = receipt.receipt_signature as Record<string, unknown> | undefined;
     if (!sigBlock?.signature) return false;
+    if (!isEd25519Key(publicKey)) return false;
     const signatureB64 = String(sigBlock.signature);
     const expectedKeyId = getKeyId(publicKey);
     if (sigBlock.key_id !== expectedKeyId) return false;
@@ -324,6 +331,21 @@ export function checkR5TamperEvident(
   publicKey?: KeyObject,
 ): CheckResult {
   const failing: Record<string, unknown>[] = [];
+
+  // A supplied verification key must be Ed25519; otherwise no signature can
+  // be checked and "valid signatures" must not be reported.
+  if (publicKey != null) {
+    const keyProblem = describeEd25519KeyProblem(publicKey, "any", "Signature verification key");
+    if (keyProblem !== null) {
+      return {
+        requirement: "R5",
+        name: "Tamper-Evident Receipts",
+        status: "FAIL",
+        message: keyProblem,
+        evidence: [{ receipt_fingerprint: null, issue: keyProblem }],
+      };
+    }
+  }
 
   for (const r of receipts) {
     const { ok, computed, expected } = verifyFingerprintForAarm(r);

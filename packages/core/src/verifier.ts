@@ -13,7 +13,7 @@ import addFormats from "ajv-formats";
 import receiptSchema from "../../../spec/schemas/receipt.schema.json";
 
 import { canonicalize, hashObj } from "./hashing.js";
-import { verify, getKeyId, sanitizeForSigning } from "./crypto.js";
+import { verify, getKeyId, sanitizeForSigning, describeEd25519KeyProblem } from "./crypto.js";
 import { computeFingerprints } from "./receipt.js";
 import type { VerificationResult, Check } from "./types.js";
 import {
@@ -218,6 +218,13 @@ function checkSignature(
   const signatureB64 = String(sigBlock.signature ?? "");
   if (!signatureB64) {
     errors.push("Receipt signature value is empty");
+    return errors;
+  }
+
+  // receipt_sig_v1 is Ed25519 only; any other key cannot verify it.
+  const keyProblem = describeEd25519KeyProblem(publicKey, "any", "Receipt signature verification key");
+  if (keyProblem !== null) {
+    errors.push(keyProblem);
     return errors;
   }
 
