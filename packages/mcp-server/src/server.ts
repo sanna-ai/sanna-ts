@@ -791,8 +791,9 @@ function handleVerifyReceipt(
   }
   const verification = verifyReceipt(receipt, publicKey);
 
-  // Also recompute fingerprints for reporting
-  const { receipt_fingerprint } = computeFingerprints(receipt);
+  // Also recompute fingerprints for reporting, under the canonical profile
+  // the verifier's evidence was evaluated with.
+  const { receipt_fingerprint } = computeFingerprints(receipt, verification.canonical_profile);
 
   return jsonResult({
     valid: verification.valid,

@@ -8,7 +8,16 @@
 import { randomUUID } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 
-import { EMPTY_HASH, canonicalize, hashContent, hashObj } from "./hashing.js";
+import {
+  EMPTY_HASH,
+  LEGACY_RECEIPT_CANONICAL_PROFILE,
+  RECEIPT_CANONICAL_PROFILE,
+  canonicalizeReceipt,
+  hashContent,
+  hashReceiptObj,
+  receiptKeyOrderDiverges,
+} from "./hashing.js";
+import type { ReceiptCanonicalProfile } from "./hashing.js";
 import { sign, getKeyId, sanitizeForSigning, assertEd25519Key } from "./crypto.js";
 import type { Receipt, CheckResult, ReceiptSignature, ContentMode } from "./types.js";
 
@@ -30,8 +39,16 @@ export const TOOL_NAME = "sanna-ts"; // v1.4: canonical SDK identity per spec §
  * Field 14: workflow_id_hash — SHA-256 of UTF-8 workflow_id. EMPTY_HASH if null/absent.
  *
  * See spec §4.1 for the full algorithm.
+ *
+ * Every hash_obj component uses `profile` (default: spec §3.1 UTF-8 key
+ * order). Pass LEGACY_RECEIPT_CANONICAL_PROFILE only to check a historical
+ * TypeScript receipt.
  */
-export function computeFingerprintInput(receipt: Record<string, unknown>): string {
+export function computeFingerprintInput(
+  receipt: Record<string, unknown>,
+  profile: ReceiptCanonicalProfile = RECEIPT_CANONICAL_PROFILE,
+): string {
+  const hashObj = (obj: unknown): string => hashReceiptObj(obj, profile);
   const correlationId = (receipt.correlation_id as string) ?? "";
 
   // Bug #4: correlation_id must not contain pipe character (matches Python ValueError)
@@ -273,25 +290,123 @@ export function computeFingerprintInput(receipt: Record<string, unknown>): strin
 
 /**
  * Compute the receipt fingerprint (16-hex) and full fingerprint (64-hex).
+ * Both come from one fingerprint input under one canonical `profile`.
  */
-export function computeFingerprints(receipt: Record<string, unknown>): {
+export function computeFingerprints(
+  receipt: Record<string, unknown>,
+  profile: ReceiptCanonicalProfile = RECEIPT_CANONICAL_PROFILE,
+): {
   receipt_fingerprint: string;
   full_fingerprint: string;
 } {
-  const input = computeFingerprintInput(receipt);
+  const input = computeFingerprintInput(receipt, profile);
   return {
     receipt_fingerprint: hashContent(input, 16),
     full_fingerprint: hashContent(input, 64),
   };
 }
 
+/**
+ * Recompute context_hash / output_hash from the receipt's own inputs /
+ * outputs under one canonical `profile`. A digest is null when the receipt
+ * carries no such content (falsy inputs / outputs). Shared by the verifier
+ * and by signReceipt's profile selection.
+ */
+export function computeContentHashes(
+  receipt: Record<string, unknown>,
+  profile: ReceiptCanonicalProfile = RECEIPT_CANONICAL_PROFILE,
+): { context_hash: string | null; output_hash: string | null } {
+  const inputs = receipt.inputs;
+  const outputs = receipt.outputs;
+  const context_hash = inputs ? hashReceiptObj(inputs, profile) : null;
+  const output_hash = outputs ? hashReceiptObj(outputs, profile) : null;
+  return { context_hash, output_hash };
+}
+
 // ── Receipt signing ──────────────────────────────────────────────────
+
+type ReceiptCommitments = ReturnType<typeof computeFingerprints> &
+  ReturnType<typeof computeContentHashes>;
+
+function commitmentsUnder(
+  receipt: Record<string, unknown>,
+  profile: ReceiptCanonicalProfile,
+): ReceiptCommitments | null {
+  try {
+    return { ...computeFingerprints(receipt, profile), ...computeContentHashes(receipt, profile) };
+  } catch {
+    // Not computable under this profile (e.g. a property name that is not
+    // valid Unicode has no §3.1 order), so this profile has no evidence to
+    // match. Nothing is selected because of the failure: legacy is chosen
+    // only on a positive match of its own computed commitments, and when no
+    // legacy match exists signReceipt runs the normal §3.1 path, which raises
+    // exactly what it raised before.
+    return null;
+  }
+}
+
+/**
+ * True when `c` reproduces the receipt's stored commitments. Fingerprints
+ * must match exactly (same rule as the verifier: short always, full when
+ * present). A content digest counts only when it distinguishes the two
+ * profiles (`other` computes a different value, or cannot compute one):
+ * a digest both profiles agree on carries no evidence for either, and for a
+ * stripped hashes_only receipt it is not recomputable at all. Its integrity
+ * is the verifier's concern; it is still bound by the fingerprint.
+ */
+function commitmentsFit(
+  receipt: Record<string, unknown>,
+  c: ReceiptCommitments,
+  other: ReceiptCommitments | null,
+): boolean {
+  if (c.receipt_fingerprint !== String(receipt.receipt_fingerprint ?? "")) return false;
+  const full = String(receipt.full_fingerprint ?? "");
+  if (full && c.full_fingerprint !== full) return false;
+  for (const field of ["context_hash", "output_hash"] as const) {
+    const computed = c[field];
+    const stored = String(receipt[field] ?? "");
+    if (computed === null || !stored) continue;
+    if (other !== null && other[field] === computed) continue;
+    if (computed !== stored) return false;
+  }
+  return true;
+}
+
+/**
+ * Canonical profile under which signReceipt signs `receipt`.
+ *
+ * Always spec §3.1, except for an existing receipt whose fingerprints and
+ * profile-distinguishing content digests were written by an earlier
+ * TypeScript release in the legacy UTF-16 key order and do not fit §3.1.
+ * Re-signing such a receipt (e.g. with a new key) keeps its receipt_id,
+ * hashes and fingerprints, so the signature must cover the same byte order
+ * or the result would be an unverifiable mixed-profile receipt. Brand-new
+ * receipts (generateReceipt) always fit §3.1. The choice is made only from
+ * recomputed evidence -- never from tool_name, signed_by or any other label
+ * -- and there is no caller-selectable legacy mode.
+ */
+function signingProfileFor(receipt: Record<string, unknown>): ReceiptCanonicalProfile {
+  // Identical bytes under both profiles: nothing to choose.
+  if (!receiptKeyOrderDiverges(receipt)) return RECEIPT_CANONICAL_PROFILE;
+  const legacy = commitmentsUnder(receipt, LEGACY_RECEIPT_CANONICAL_PROFILE);
+  if (legacy === null) return RECEIPT_CANONICAL_PROFILE;
+  const current = commitmentsUnder(receipt, RECEIPT_CANONICAL_PROFILE);
+  if (current !== null && commitmentsFit(receipt, current, legacy)) return RECEIPT_CANONICAL_PROFILE;
+  return commitmentsFit(receipt, legacy, current)
+    ? LEGACY_RECEIPT_CANONICAL_PROFILE
+    : RECEIPT_CANONICAL_PROFILE;
+}
 
 /**
  * Sign a receipt dict and add receipt_signature block.
  *
  * The signing material is the canonical JSON of the entire receipt
- * with receipt_signature.signature set to "" (placeholder).
+ * with receipt_signature.signature set to "" (placeholder), in spec §3.1
+ * key order. The receipt's existing content is never modified. The one
+ * exception to §3.1: re-signing an unchanged historical TypeScript receipt
+ * whose hashes and fingerprints are in the legacy UTF-16 key order signs
+ * that same order, so the receipt stays single-profile and verifiable (see
+ * signingProfileFor).
  */
 export function signReceipt(
   receipt: Record<string, unknown>,
@@ -314,8 +429,8 @@ export function signReceipt(
   // Create signable copy with placeholder signature
   const signable = structuredClone(receipt);
   signable.receipt_signature = sigBlock;
-  const sanitized = sanitizeForSigning(signable);
-  const canonical = canonicalize(sanitized);
+  const sanitized = sanitizeForSigning(signable) as Record<string, unknown>;
+  const canonical = canonicalizeReceipt(sanitized, signingProfileFor(sanitized));
   const data = Buffer.from(canonical, "utf-8");
 
   // Sign and replace placeholder
@@ -497,8 +612,8 @@ export function generateReceipt(params: ReceiptParams): Receipt {
     );
   }
 
-  const contextHash = hashObj(params.inputs);
-  const outputHash = hashObj(params.outputs);
+  const contextHash = hashReceiptObj(params.inputs, RECEIPT_CANONICAL_PROFILE);
+  const outputHash = hashReceiptObj(params.outputs, RECEIPT_CANONICAL_PROFILE);
 
   const checksPassed = params.checks.filter((c) => c.passed).length;
   const checksFailed = params.checks.filter((c) => !c.passed).length;

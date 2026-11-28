@@ -16,6 +16,7 @@ import AdmZip from "adm-zip";
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { resolve, dirname, posix } from "node:path";
 import { createPublicKey } from "node:crypto";
+import type { KeyObject } from "node:crypto";
 import yaml from "js-yaml";
 
 import { verifyConstitutionSignature, parseConstitution } from "./constitution.js";
@@ -234,14 +235,32 @@ export function verifyBundle(
     return entry ? entry.getData() : null;
   }
 
-  // Step 2: Receipt schema (use verifyReceipt without a key for schema check)
+  // Step 2: Receipt schema (signature/timestamp errors excluded)
   const receiptSigBlock = (receipt.receipt_signature ?? {}) as Record<string, unknown>;
   const receiptKeyId = receiptSigBlock.key_id as string ?? "";
   const receiptPubKeyData = resolveKey(receiptKeyId) ?? pubKeyEntries[0]?.getData();
 
-  const schemaResult = verifyReceipt(receipt);
-  const schemaErrors = schemaResult.errors.filter(
-    (e) => !e.includes("signature") && !e.toLowerCase().includes("timestamp"),
+  // One verifyReceipt call supplies steps 2, 3 and 6, so the schema verdict,
+  // fingerprint and signature all come from a single canonical profile
+  // (spec §3.1, or legacy TS key order for historical receipts) and the
+  // receipt schema is evaluated once.
+  let receiptPubKey: KeyObject | undefined;
+  let receiptKeyError = false;
+  if (receiptSigBlock.signature && receiptPubKeyData) {
+    try {
+      receiptPubKey = createPublicKey({
+        key: receiptPubKeyData.toString("utf-8"),
+        format: "pem",
+        type: "spki",
+      });
+    } catch {
+      receiptKeyError = true;
+    }
+  }
+  const receiptResult = verifyReceipt(receipt, receiptPubKey);
+
+  const schemaErrors = receiptResult.errors.filter(
+    (e) => !e.toLowerCase().includes("signature") && !e.toLowerCase().includes("timestamp"),
   );
   if (schemaErrors.length === 0) {
     checks.push({ name: "Receipt schema", passed: true, detail: "Schema valid" });
@@ -254,7 +273,7 @@ export function verifyBundle(
   // Step 3: Receipt fingerprint
   try {
     const { receipt_fingerprint: computed16 } =
-      computeFingerprints(receipt);
+      computeFingerprints(receipt, receiptResult.canonical_profile);
     const expected16 = String(receipt.receipt_fingerprint ?? "");
     if (computed16 === expected16) {
       checks.push({ name: "Receipt fingerprint", passed: true, detail: `Fingerprint intact: ${expected16}` });
@@ -331,27 +350,20 @@ export function verifyBundle(
     checks.push({ name: "Provenance chain", passed: false, detail: "Cannot verify: constitution failed to load" });
   }
 
-  // Step 6: Receipt signature
-  const sigBlock = (receipt.receipt_signature ?? {}) as Record<string, unknown>;
-  if (sigBlock.signature) {
+  // Step 6: Receipt signature (from the same verifyReceipt result as steps 2-3)
+  if (receiptSigBlock.signature) {
     if (receiptPubKeyData) {
-      try {
-        const pubKey = createPublicKey({
-          key: receiptPubKeyData.toString("utf-8"),
-          format: "pem",
-          type: "spki",
-        });
-        const result = verifyReceipt(receipt, pubKey);
-        const sigErrors = result.errors.filter((e) => e.includes("signature") || e.includes("Signature"));
+      if (receiptKeyError || !receiptPubKey) {
+        checks.push({ name: "Receipt signature", passed: false, detail: "Signature verification error" });
+        errors.push("Receipt signature verification error");
+      } else {
+        const sigErrors = receiptResult.errors.filter((e) => e.includes("signature") || e.includes("Signature"));
         if (sigErrors.length === 0) {
           checks.push({ name: "Receipt signature", passed: true, detail: "Ed25519 signature valid" });
         } else {
           checks.push({ name: "Receipt signature", passed: false, detail: "Ed25519 signature verification failed" });
           errors.push("Receipt signature verification failed");
         }
-      } catch {
-        checks.push({ name: "Receipt signature", passed: false, detail: "Signature verification error" });
-        errors.push("Receipt signature verification error");
       }
     } else {
       checks.push({ name: "Receipt signature", passed: false, detail: "No public key available" });

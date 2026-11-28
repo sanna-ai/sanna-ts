@@ -1,4 +1,6 @@
 import { describe, it, expect } from "vitest";
+import { createHash } from "node:crypto";
+import { hashObj } from "@sanna-ai/core";
 import {
   computeInputHash,
   computeReasoningHash,
@@ -23,6 +25,18 @@ describe("computeInputHash", () => {
     const h1 = computeInputHash("search", { query: "alpha" });
     const h2 = computeInputHash("search", { query: "beta" });
     expect(h1).not.toBe(h2);
+  });
+
+  it("orders argument names by UTF-8 bytes (spec §3.1, Python sort_keys)", () => {
+    const S = String.fromCodePoint(0x10400); // supplementary plane
+    const P = String.fromCodePoint(0xe123); // BMP private use: UTF-8 before S, UTF-16 after
+    // json.dumps({...}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    const python = `{"arguments":{"${P}":{"${P}":2,"${S}":1},"${S}":"s"},"tool_name":"search"}`;
+    const expected = createHash("sha256").update(python, "utf-8").digest("hex");
+    expect(computeInputHash("search", { [S]: "s", [P]: { [S]: 1, [P]: 2 } })).toBe(expected);
+    expect(computeInputHash("search", { [P]: { [P]: 2, [S]: 1 }, [S]: "s" })).toBe(expected);
+    // Names without such a pair are unchanged from hashObj.
+    expect(computeInputHash("search", { query: "é" })).toBe(hashObj({ tool_name: "search", arguments: { query: "é" } }));
   });
 });
 

@@ -28,7 +28,13 @@ export {
   hashBytes,
   hashContent,
   hashObj,
+  canonicalizeReceipt,
+  hashReceiptObj,
+  RECEIPT_CANONICAL_PROFILE,
+  LEGACY_RECEIPT_CANONICAL_PROFILE,
 } from "./hashing.js";
+
+export type { ReceiptCanonicalProfile } from "./hashing.js";
 
 export {
   generateKeypair,

@@ -6,7 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { hashObj } from "./hashing.js";
+import { hashReceiptObj } from "./hashing.js";
 import { computeFingerprints } from "./receipt.js";
 
 // ── Types ────────────────────────────────────────────────────────────
@@ -224,8 +224,8 @@ export function applyRedactionMarkers(
   // Recompute content hashes from marker-bearing inputs/outputs
   const updatedInputs = (receipt.inputs ?? {}) as Record<string, unknown>;
   const updatedOutputs = (receipt.outputs ?? {}) as Record<string, unknown>;
-  receipt.context_hash = hashObj(updatedInputs);
-  receipt.output_hash = hashObj(updatedOutputs);
+  receipt.context_hash = hashReceiptObj(updatedInputs);
+  receipt.output_hash = hashReceiptObj(updatedOutputs);
 
   // Record redaction metadata
   receipt.redacted_fields = redactedPaths;

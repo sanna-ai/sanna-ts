@@ -12,9 +12,15 @@ import addFormats from "ajv-formats";
 
 import receiptSchema from "../../../spec/schemas/receipt.schema.json";
 
-import { canonicalize, hashObj } from "./hashing.js";
+import {
+  LEGACY_RECEIPT_CANONICAL_PROFILE,
+  RECEIPT_CANONICAL_PROFILE,
+  canonicalizeReceipt,
+  receiptKeyOrderDiverges,
+} from "./hashing.js";
+import type { ReceiptCanonicalProfile } from "./hashing.js";
 import { verify, getKeyId, sanitizeForSigning, describeEd25519KeyProblem } from "./crypto.js";
-import { computeFingerprints } from "./receipt.js";
+import { computeContentHashes, computeFingerprints } from "./receipt.js";
 import type { VerificationResult, Check } from "./types.js";
 import {
   verifySessionManifestReceipt,
@@ -210,6 +216,7 @@ function checkSchema(receipt: Record<string, unknown>): string[] {
 function checkSignature(
   receipt: Record<string, unknown>,
   publicKey: KeyObject,
+  profile: ReceiptCanonicalProfile,
 ): string[] {
   const errors: string[] = [];
   const sigBlock = receipt.receipt_signature as Record<string, unknown> | undefined;
@@ -247,7 +254,7 @@ function checkSignature(
 
   try {
     const sanitized = sanitizeForSigning(signable);
-    const canonical = canonicalize(sanitized);
+    const canonical = canonicalizeReceipt(sanitized, profile);
     const data = Buffer.from(canonical, "utf-8");
     const valid = verify(data, signatureB64, publicKey);
     if (!valid) {
@@ -260,11 +267,14 @@ function checkSignature(
   return errors;
 }
 
-function checkFingerprint(receipt: Record<string, unknown>): string[] {
+function checkFingerprint(
+  receipt: Record<string, unknown>,
+  profile: ReceiptCanonicalProfile,
+): string[] {
   const errors: string[] = [];
 
   const { receipt_fingerprint: computed16, full_fingerprint: computed64 } =
-    computeFingerprints(receipt);
+    computeFingerprints(receipt, profile);
 
   const expected16 = String(receipt.receipt_fingerprint ?? "");
   const expected64 = String(receipt.full_fingerprint ?? "");
@@ -284,32 +294,96 @@ function checkFingerprint(receipt: Record<string, unknown>): string[] {
   return errors;
 }
 
-function checkContentHashes(receipt: Record<string, unknown>): string[] {
+function checkContentHashes(
+  receipt: Record<string, unknown>,
+  profile: ReceiptCanonicalProfile,
+): string[] {
   const errors: string[] = [];
-  const inputs = receipt.inputs as Record<string, unknown> | undefined;
-  const outputs = receipt.outputs as Record<string, unknown> | undefined;
-
-  if (inputs) {
-    const computed = hashObj(inputs);
-    const expected = String(receipt.context_hash ?? "");
-    if (expected && computed !== expected) {
-      errors.push(
-        `context_hash mismatch: computed '${computed}', expected '${expected}'`,
-      );
+  const computed = computeContentHashes(receipt, profile);
+  for (const field of ["context_hash", "output_hash"] as const) {
+    const value = computed[field];
+    const expected = String(receipt[field] ?? "");
+    if (value !== null && expected && value !== expected) {
+      errors.push(`${field} mismatch: computed '${value}', expected '${expected}'`);
     }
   }
-
-  if (outputs) {
-    const computed = hashObj(outputs);
-    const expected = String(receipt.output_hash ?? "");
-    if (expected && computed !== expected) {
-      errors.push(
-        `output_hash mismatch: computed '${computed}', expected '${expected}'`,
-      );
-    }
-  }
-
   return errors;
+}
+
+// ── Receipt evidence under one canonical profile ─────────────────────
+
+/**
+ * Cryptographic evidence of one receipt, every part computed under the same
+ * canonical profile: content hashes, short + full fingerprint, Ed25519
+ * signature. Results from different profiles are never combined.
+ */
+export interface ReceiptEvidence {
+  profile: ReceiptCanonicalProfile;
+  fingerprintErrors: string[];
+  contentHashErrors: string[];
+  /** null when no key was supplied (signature not checked). */
+  signatureErrors: string[] | null;
+}
+
+function evaluateEvidenceUnder(
+  receipt: Record<string, unknown>,
+  profile: ReceiptCanonicalProfile,
+  publicKey: KeyObject | undefined,
+  checkContent: boolean,
+): ReceiptEvidence {
+  const signatureErrors = publicKey ? checkSignature(receipt, publicKey, profile) : null;
+  let fingerprintErrors: string[];
+  let contentHashErrors: string[];
+  try {
+    fingerprintErrors = checkFingerprint(receipt, profile);
+    contentHashErrors = checkContent ? checkContentHashes(receipt, profile) : [];
+  } catch (e) {
+    // Ordinary receipts keep their existing behavior (the error propagates).
+    // Only where the profiles can disagree (e.g. a property name that is not
+    // valid Unicode, which §3.1 rejects) is the failure recorded so that the
+    // other profile can still be evaluated on its own.
+    if (profile === RECEIPT_CANONICAL_PROFILE && !receiptKeyOrderDiverges(receipt)) throw e;
+    fingerprintErrors = [`Receipt canonicalization failed (${profile}): ${e}`];
+    contentHashErrors = [];
+  }
+  return { profile, fingerprintErrors, contentHashErrors, signatureErrors };
+}
+
+function evidenceIntact(e: ReceiptEvidence, includeSignature: boolean): boolean {
+  if (e.fingerprintErrors.length > 0 || e.contentHashErrors.length > 0) return false;
+  return !includeSignature || e.signatureErrors === null || e.signatureErrors.length === 0;
+}
+
+/**
+ * Evaluate receipt evidence, spec §3.1 profile first.
+ *
+ * The legacy UTF-16 profile (historical TypeScript receipts) is evaluated
+ * only when the §3.1 evidence does not fully verify AND the receipt contains
+ * property names the two profiles order differently -- otherwise both
+ * profiles produce identical bytes and the result could not change.
+ *
+ * The returned evidence is always one profile's complete result:
+ * 1. the first profile under which everything (incl. signature, when a key
+ *    is given) verifies;
+ * 2. else the first profile whose content hashes + fingerprints verify
+ *    (its signature errors are reported);
+ * 3. else the §3.1 result.
+ * Issuer labels (tool_name, signed_by, ...) play no part in the choice.
+ */
+export function evaluateReceiptEvidence(
+  receipt: Record<string, unknown>,
+  publicKey?: KeyObject,
+  options: { checkContentHashes?: boolean } = {},
+): ReceiptEvidence {
+  const checkContent = options.checkContentHashes ?? true;
+  const current = evaluateEvidenceUnder(receipt, RECEIPT_CANONICAL_PROFILE, publicKey, checkContent);
+  if (evidenceIntact(current, true) || !receiptKeyOrderDiverges(receipt)) return current;
+
+  const legacy = evaluateEvidenceUnder(receipt, LEGACY_RECEIPT_CANONICAL_PROFILE, publicKey, checkContent);
+  if (evidenceIntact(legacy, true)) return legacy;
+  if (evidenceIntact(current, false)) return current;
+  if (evidenceIntact(legacy, false)) return legacy;
+  return current;
 }
 
 /**
@@ -856,11 +930,19 @@ export function verifyReceipt(
     );
   }
 
+  // Signature, fingerprints and content hashes are evaluated together under
+  // one canonical profile (spec §3.1 first; legacy TS order only when
+  // relevant). A stripped hashes_only receipt has no content to rehash.
+  const hashesOnly = classifyGatewayHashesOnly(receipt);
+  const evidence = evaluateReceiptEvidence(receipt, publicKey, {
+    checkContentHashes: !hashesOnly.stripped,
+  });
+
   // 2. Signature verification
   let signatureVerified = false;
   if (publicKey) {
     checksPerformed.push("signature");
-    const sigErrors = checkSignature(receipt, publicKey);
+    const sigErrors = evidence.signatureErrors ?? [];
     allErrors.push(...sigErrors);
     signatureVerified = sigErrors.length === 0;
   } else if (receipt.receipt_signature) {
@@ -869,17 +951,23 @@ export function verifyReceipt(
 
   // 3. Fingerprint recalculation
   checksPerformed.push("fingerprint");
-  const fpErrors = checkFingerprint(receipt);
-  allErrors.push(...fpErrors);
+  allErrors.push(...evidence.fingerprintErrors);
 
   // 4. Content hash verification
   checksPerformed.push("content_hashes");
-  const hashesOnly = classifyGatewayHashesOnly(receipt);
   allErrors.push(...hashesOnly.errors);
   warnings.push(...hashesOnly.warnings);
   if (!hashesOnly.stripped) {
-    const hashErrors = checkContentHashes(receipt);
-    allErrors.push(...hashErrors);
+    allErrors.push(...evidence.contentHashErrors);
+  }
+  if (evidence.profile === LEGACY_RECEIPT_CANONICAL_PROFILE) {
+    warnings.push(
+      "LEGACY_UTF16_KEY_ORDER: content hashes, fingerprints" +
+        (publicKey ? " and signature" : "") +
+        " were evaluated under the historical TypeScript canonicalization " +
+        "(property names in UTF-16 code-unit order). New receipts use spec " +
+        "Section 3.1 UTF-8 byte order.",
+    );
   }
   // hashes_only omission attribution: fingerprint-bound declaration, or a
   // verified trusted signature for legacy receipts. Skipped when the
@@ -926,6 +1014,7 @@ export function verifyReceipt(
     warnings,
     checks_performed: checksPerformed,
     checks: manifestChecks,
+    canonical_profile: evidence.profile,
   };
 }
 

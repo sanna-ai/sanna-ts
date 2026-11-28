@@ -13,7 +13,7 @@
  *                    sanna.gateway.receipt_v2.compute_receipt_triad.
  */
 
-import { hashObj } from "@sanna-ai/core";
+import { hashObj, hashReceiptObj } from "@sanna-ai/core";
 import type { AuthorityDecision, CheckResult } from "@sanna-ai/core";
 
 // ── Types ────────────────────────────────────────────────────────────
@@ -29,12 +29,16 @@ export interface ReceiptTriad {
 
 /**
  * Hash of the incoming request: tool name + arguments.
+ *
+ * Receipt evidence over caller-supplied argument names, so it uses the
+ * receipt canonical encoding (spec §3.1 UTF-8 key order, Python
+ * `sort_keys=True`) rather than `hashObj`'s UTF-16 order.
  */
 export function computeInputHash(
   toolName: string,
   args: Record<string, unknown>,
 ): string {
-  return hashObj({ tool_name: toolName, arguments: args });
+  return hashReceiptObj({ tool_name: toolName, arguments: args });
 }
 
 /**

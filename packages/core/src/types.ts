@@ -419,6 +419,13 @@ export interface VerificationResult {
   warnings: string[];
   checks_performed: string[];
   checks?: Check[];
+  /**
+   * Receipt canonicalization profile under which the reported content-hash,
+   * fingerprint and signature results were ALL computed (never mixed):
+   * "utf8_key_order" (spec §3.1) or "legacy_utf16_key_order" (historical
+   * TypeScript receipts). Set by verifyReceipt.
+   */
+  canonical_profile?: "utf8_key_order" | "legacy_utf16_key_order";
 }
 
 // ── Store types ─────────────────────────────────────────────────────

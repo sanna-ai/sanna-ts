@@ -3,6 +3,18 @@
 All notable changes to the sanna-ts SDK are documented here.
 Format: Keep a Changelog. Versioning: Semantic Versioning.
 
+## [Unreleased] -- receipt Unicode key order (spec §3.1)
+
+### Fixed
+- `@sanna-ai/core`: receipts are now written with spec §3.1 Sanna Canonical JSON -- object property names ordered by the byte order of their UTF-8 encoding (Python `sort_keys`, code-point order), recursively, with integer-looking names ordered lexically. This applies to `context_hash` / `output_hash`, every `hash_obj` fingerprint component (short and full fingerprint), the `receipt_sig_v1` signing bytes (after the existing sanitization), library redaction rehashing and the gateway input digest. Earlier releases ordered names by UTF-16 code units (JCS), which differs from §3.1 only when a supplementary-plane character meets U+E000..U+FFFF at the same position (e.g. U+10400 vs U+E123). New receipts reject property names containing unpaired surrogates (no defined UTF-8 order). Arrays and scalar serialization are unchanged.
+- Verification (`verifyReceipt`, `verifyReceiptSet`, `verifyBundle`, AARM R5, MCP `verify_receipt`): content hashes, both fingerprints and the signature are evaluated together under the §3.1 profile first. Only when that does not fully verify and the receipt contains property names the two orders sort differently is the whole set re-evaluated under the legacy UTF-16 profile, so historical TypeScript receipts keep verifying (warning `LEGACY_UTF16_KEY_ORDER`). Results are never combined across profiles; issuer labels play no part; unsigned receipts are never treated as authenticated. `VerificationResult.canonical_profile` reports the profile used. `verifyBundle` now derives its schema, fingerprint and signature steps from one `verifyReceipt` call.
+- `signReceipt` keeps re-signed historical receipts verifiable: signing bytes are §3.1, except when an existing receipt's fingerprints (and any content digest that distinguishes the two orders) reproduce only under the legacy UTF-16 order and not under §3.1 -- an unchanged historical TypeScript receipt re-signed with a new key. That receipt is signed in the same legacy order, keeping its `receipt_id`, hashes and fingerprints, instead of becoming an unverifiable mixed-profile receipt. The choice is derived only from recomputed evidence (no labels, no caller-selectable legacy mode); receipts from `generateReceipt` always sign §3.1.
+- `@sanna-ai/gateway` `computeInputHash` (receipt triad `input_hash`, over caller-supplied argument names) uses `hashReceiptObj` (§3.1), matching Python. `computeReasoningHash` and the rest of the triad are unchanged.
+- `canonicalize` / `hashObj` are unchanged, so constitutions, approvals, identity claims and other non-receipt artifacts keep their bytes.
+
+### Added
+- `canonicalizeReceipt`, `hashReceiptObj`, `RECEIPT_CANONICAL_PROFILE`, `LEGACY_RECEIPT_CANONICAL_PROFILE`, `ReceiptCanonicalProfile`; optional `profile` argument on `computeFingerprints` / `computeFingerprintInput` (default §3.1).
+
 ## [Unreleased] -- gateway manifest privacy evidence
 
 ### Fixed
