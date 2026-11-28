@@ -89,8 +89,10 @@ Usage: sanna-mcp-server [options]
 Options:
   --constitution-path <path>   Default constitution YAML path
   --db-path <path>             SQLite receipts database path
-  --signing-key-path <path>    Ed25519 private key for signing
-  --public-key-path <path>     Ed25519 public key for verification
+  --signing-key-path <path>    Operator Ed25519 private key for receipt signing
+                               (requires --public-key-path and --constitution-path;
+                               the pinned constitution must verify before signing)
+  --public-key-path <path>     Trusted constitution author Ed25519 public key
   -h, --help                   Show this help
 
 Environment variables:

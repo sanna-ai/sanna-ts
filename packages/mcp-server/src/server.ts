@@ -22,6 +22,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 
 import { readFileSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
 
 import {
   evaluateAuthority,
@@ -55,6 +56,7 @@ import type {
   IdentityClaim,
 } from "@sanna-ai/core";
 
+import { createPublicKey } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 
 // ── Size guards ─────────────────────────────────────────────────────
@@ -125,7 +127,11 @@ const TOOLS = [
     description:
       "Generate a Sanna governance receipt from query/context/response. " +
       "Runs C1-C5 coherence checks and constitutional invariant checks. " +
-      "Optionally signs the receipt with a private key.",
+      "When the server is configured with an operator signing key, the receipt is " +
+      "signed only after the server-pinned constitution verifies against the " +
+      "server-pinned trusted author key; per-request trust paths must match the " +
+      "pinned configuration. Without operator signing configured, returns an " +
+      "unsigned inspection receipt.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -144,15 +150,16 @@ const TOOLS = [
         },
         constitution_path: {
           type: "string",
-          description: "Path to constitution YAML (optional)",
-        },
-        signing_key_path: {
-          type: "string",
-          description: "Path to Ed25519 private key for signing (optional)",
+          description:
+            "Path to constitution YAML (optional). When operator signing is " +
+            "configured, must match the server-pinned constitution path.",
         },
         public_key_path: {
           type: "string",
-          description: "Path to public key for constitution signature verification (optional)",
+          description:
+            "Path to public key for constitution signature verification (optional). " +
+            "When operator signing is configured, must match the server-pinned " +
+            "trusted author key path.",
         },
         agent_model: {
           type: "string",
@@ -189,7 +196,10 @@ const TOOLS = [
         },
         public_key_path: {
           type: "string",
-          description: "Path to Ed25519 public key for signature verification (optional)",
+          description:
+            "Path to Ed25519 public key for signature verification (optional). " +
+            "If omitted and operator signing is configured, the pinned operator " +
+            "signer's public key is used.",
         },
       },
       required: ["receipt_json"],
@@ -426,10 +436,117 @@ function jsonResult(data: unknown): ToolResult {
 // ── Server configuration ────────────────────────────────────────────
 
 export interface SannaMCPConfig {
+  /**
+   * Default constitution path. When `signingKeyPath` is set this is the
+   * pinned constitution every operator-signed receipt is bound to.
+   */
   constitutionPath?: string;
   dbPath?: string;
+  /**
+   * Operator Ed25519 private key. When set, sanna_generate_receipt signs
+   * receipts only after the pinned constitution verifies against the pinned
+   * trusted author key (`publicKeyPath`). Both must be configured.
+   */
   signingKeyPath?: string;
+  /**
+   * Trusted constitution author public key. Required (pinned) whenever
+   * `signingKeyPath` is set.
+   */
   publicKeyPath?: string;
+}
+
+// ── Operator signing trust ──────────────────────────────────────────
+
+interface OperatorSigningTrust {
+  constitution: Constitution;
+  privateKey: KeyObject;
+}
+
+type TrustResolution =
+  | { ok: true; trust: OperatorSigningTrust }
+  | { ok: false; error: string };
+
+function isBlankString(value: unknown): boolean {
+  return typeof value !== "string" || value.trim() === "";
+}
+
+/**
+ * A per-request trust path is acceptable in operator-signing mode only when
+ * absent or when it resolves to exactly the server-pinned path.
+ */
+function conflictsWithPinned(requestValue: unknown, pinnedPath: string): boolean {
+  if (requestValue === undefined) return false;
+  if (isBlankString(requestValue)) return true;
+  return resolvePath(requestValue as string) !== resolvePath(pinnedPath);
+}
+
+/**
+ * Resolve operator signing trust exclusively from server configuration.
+ * Fails closed on missing/blank pinned config, per-request conflicts, load
+ * failures, or a constitution that does not verify against the pinned
+ * trusted author key. Never reads caller-selected key material.
+ */
+function resolveOperatorSigningTrust(
+  args: Record<string, unknown>,
+  config: SannaMCPConfig,
+): TrustResolution {
+  const refuse = (reason: string): TrustResolution => ({
+    ok: false,
+    error: `Operator signing refused: ${reason}`,
+  });
+
+  if (isBlankString(config.signingKeyPath)) {
+    return refuse("configured operator signing key path is blank");
+  }
+  if (isBlankString(config.publicKeyPath)) {
+    return refuse("no trusted constitution author key is pinned in server configuration");
+  }
+  if (isBlankString(config.constitutionPath)) {
+    return refuse("no constitution is pinned in server configuration");
+  }
+
+  const signingKeyPath = config.signingKeyPath as string;
+  const pinnedPublicKeyPath = config.publicKeyPath as string;
+  const pinnedConstitutionPath = config.constitutionPath as string;
+
+  if (conflictsWithPinned(args.constitution_path, pinnedConstitutionPath)) {
+    return refuse("per-request constitution_path conflicts with the pinned constitution");
+  }
+  if (conflictsWithPinned(args.public_key_path, pinnedPublicKeyPath)) {
+    return refuse("per-request public_key_path conflicts with the pinned trusted author key");
+  }
+
+  let constitution: Constitution;
+  let authorKey: KeyObject;
+  try {
+    constitution = loadConstitution(pinnedConstitutionPath);
+  } catch (e) {
+    return refuse(`pinned constitution could not be loaded: ${(e as Error).message}`);
+  }
+  try {
+    authorKey = loadPublicKey(pinnedPublicKeyPath);
+  } catch (e) {
+    return refuse(`pinned trusted author key could not be loaded: ${(e as Error).message}`);
+  }
+
+  let verified = false;
+  try {
+    verified = verifyConstitutionSignature(constitution, authorKey);
+  } catch {
+    verified = false;
+  }
+  if (!verified || !constitution.policy_hash) {
+    return refuse("pinned constitution failed signature verification against the pinned trusted author key");
+  }
+
+  let privateKey: KeyObject;
+  try {
+    privateKey = loadPrivateKey(signingKeyPath);
+  } catch (e) {
+    return refuse(`pinned operator signing key could not be loaded: ${(e as Error).message}`);
+  }
+
+  return { ok: true, trust: { constitution, privateKey } };
 }
 
 // ── Tool handlers ───────────────────────────────────────────────────
@@ -465,18 +582,18 @@ function handleGenerateReceipt(
   args: Record<string, unknown>,
   config: SannaMCPConfig,
 ): ToolResult {
+  // Signing keys are operator-pinned server configuration only. A caller-
+  // selected private key path is refused outright and never opened.
+  if (Object.prototype.hasOwnProperty.call(args, "signing_key_path")) {
+    return errorResult(
+      "signing_key_path is not accepted per request; receipt signing uses only " +
+        "the operator signing key pinned in server configuration",
+    );
+  }
+
   const query = String(args.query ?? "");
   const context = String(args.context ?? "");
   const response = String(args.response ?? "");
-  const constitutionPath = String(
-    args.constitution_path ?? config.constitutionPath ?? "",
-  );
-  const signingKeyPath = String(
-    args.signing_key_path ?? config.signingKeyPath ?? "",
-  );
-  const publicKeyPath = String(
-    args.public_key_path ?? config.publicKeyPath ?? "",
-  );
   const agentModel = args.agent_model !== undefined
     ? (args.agent_model === null ? null : String(args.agent_model))
     : undefined;
@@ -494,19 +611,38 @@ function handleGenerateReceipt(
   checkInputSize(context, "context");
   checkInputSize(response, "response");
 
-  // Load constitution if provided
   let constitution: Constitution | undefined;
-  if (constitutionPath) {
-    constitution = loadConstitution(constitutionPath);
+  let operatorSigningKey: KeyObject | undefined;
 
-    // Verify constitution signature if public key provided
-    if (publicKeyPath) {
-      const pubKey = loadPublicKey(publicKeyPath);
-      const sigValid = verifyConstitutionSignature(constitution, pubKey);
-      if (!sigValid) {
-        return errorResult(
-          `Constitution signature verification failed: ${constitutionPath}`,
-        );
+  if (config.signingKeyPath !== undefined) {
+    // Operator-signed path: signer, trusted author key and constitution all
+    // come from pinned server configuration, and the constitution must verify
+    // before anything is signed.
+    const resolution = resolveOperatorSigningTrust(args, config);
+    if (!resolution.ok) return errorResult(resolution.error);
+    constitution = resolution.trust.constitution;
+    operatorSigningKey = resolution.trust.privateKey;
+  } else {
+    // Unsigned inspection path: caller-supplied material is permitted, but
+    // the resulting receipt is never signed.
+    const constitutionPath = String(
+      args.constitution_path ?? config.constitutionPath ?? "",
+    );
+    const publicKeyPath = String(
+      args.public_key_path ?? config.publicKeyPath ?? "",
+    );
+    if (constitutionPath) {
+      constitution = loadConstitution(constitutionPath);
+
+      // Verify constitution signature if public key provided
+      if (publicKeyPath) {
+        const pubKey = loadPublicKey(publicKeyPath);
+        const sigValid = verifyConstitutionSignature(constitution, pubKey);
+        if (!sigValid) {
+          return errorResult(
+            `Constitution signature verification failed: ${constitutionPath}`,
+          );
+        }
       }
     }
   }
@@ -548,12 +684,11 @@ function handleGenerateReceipt(
     ...(agentModelVersion !== undefined && { agent_model_version: agentModelVersion }),
   });
 
-  // Sign receipt if key is available
-  if (signingKeyPath) {
-    const privateKey = loadPrivateKey(signingKeyPath);
+  // Sign only on the verified operator-signed path.
+  if (operatorSigningKey) {
     signReceipt(
       receipt as unknown as Record<string, unknown>,
-      privateKey,
+      operatorSigningKey,
       "sanna-mcp-server",
     );
   }
@@ -566,9 +701,15 @@ function handleVerifyReceipt(
   config: SannaMCPConfig,
 ): ToolResult {
   const receiptJson = String(args.receipt_json ?? "");
-  const publicKeyPath = String(
-    args.public_key_path ?? config.publicKeyPath ?? "",
-  );
+  const callerSuppliedKey = args.public_key_path !== undefined && args.public_key_path !== null;
+  // Explicit per-call key: inspection against that key. Otherwise, in
+  // operator-signing mode the default is the pinned operator signer's public
+  // key (config.publicKeyPath is the constitution author key, a different
+  // role); in unsigned mode the legacy config.publicKeyPath default applies.
+  const operatorDefault = !callerSuppliedKey && config.signingKeyPath !== undefined;
+  const publicKeyPath = operatorDefault
+    ? ""
+    : String(args.public_key_path ?? config.publicKeyPath ?? "");
 
   if (!receiptJson) return errorResult("receipt_json is required");
   checkInputSize(receiptJson, "receipt_json");
@@ -580,7 +721,23 @@ function handleVerifyReceipt(
     return errorResult("Invalid JSON in receipt_json");
   }
 
-  const publicKey = publicKeyPath ? loadPublicKey(publicKeyPath) : undefined;
+  let publicKey: KeyObject | undefined;
+  if (operatorDefault) {
+    if (isBlankString(config.signingKeyPath)) {
+      return errorResult(
+        "Receipt verification refused: configured operator signing key path is blank",
+      );
+    }
+    try {
+      publicKey = createPublicKey(loadPrivateKey(config.signingKeyPath as string));
+    } catch (e) {
+      return errorResult(
+        `Receipt verification refused: pinned operator signing key could not be loaded: ${(e as Error).message}`,
+      );
+    }
+  } else {
+    publicKey = publicKeyPath ? loadPublicKey(publicKeyPath) : undefined;
+  }
   const verification = verifyReceipt(receipt, publicKey);
 
   // Also recompute fingerprints for reporting

@@ -1,7 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { verify as nodeVerify } from "node:crypto";
+import type { KeyObject } from "node:crypto";
 import { createSannaServer } from "../src/server.js";
 import type { SannaMCPConfig } from "../src/server.js";
 import {
@@ -19,6 +21,8 @@ import {
   signApproval,
   createIdentityClaim,
   getKeyId,
+  canonicalize,
+  verifyReceipt,
 } from "@sanna-ai/core";
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -344,7 +348,7 @@ describe("sanna_generate_receipt", () => {
     }
   });
 
-  it("should sign receipt when signing key provided", async () => {
+  it("should refuse a caller-selected signing_key_path (never opens caller key)", async () => {
     const { keyPath } = writeKeypair();
     const { client, cleanup } = await createTestClient();
     try {
@@ -356,10 +360,23 @@ describe("sanna_generate_receipt", () => {
           signing_key_path: keyPath,
         },
       });
-      const data = JSON.parse((result.content as any)[0].text);
-      expect(data.receipt_signature).toBeDefined();
-      expect(data.receipt_signature.signature).toBeTruthy();
-      expect(data.receipt_signature.scheme).toBe("receipt_sig_v1");
+      expect((result as any).isError).toBe(true);
+      const text = (result.content as any)[0].text as string;
+      expect(text).toContain("signing_key_path");
+      expect(text).not.toContain("receipt_signature");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("should not advertise signing_key_path in the tool input schema", async () => {
+    const { client, cleanup } = await createTestClient();
+    try {
+      const result = await client.listTools();
+      const tool = result.tools.find((t) => t.name === "sanna_generate_receipt");
+      expect(tool).toBeDefined();
+      const props = (tool!.inputSchema as any).properties ?? {};
+      expect(props.signing_key_path).toBeUndefined();
     } finally {
       await cleanup();
     }
@@ -423,6 +440,388 @@ describe("sanna_generate_receipt", () => {
     } finally {
       await cleanup();
     }
+  });
+});
+
+// ── Operator-signed receipts: pinned signer / author key / constitution ──
+
+function writeNamedKeypair(name: string): {
+  keyPath: string;
+  pubPath: string;
+  privateKey: KeyObject;
+  publicKey: KeyObject;
+} {
+  const kp = generateKeypair();
+  const keyPath = join(tmpDir, `${name}.key`);
+  const pubPath = join(tmpDir, `${name}.pub`);
+  writeFileSync(keyPath, exportPrivateKeyPem(kp.privateKey), "utf-8");
+  writeFileSync(pubPath, exportPublicKeyPem(kp.publicKey), "utf-8");
+  return { keyPath, pubPath, privateKey: kp.privateKey, publicKey: kp.publicKey };
+}
+
+function writeConstitutionSignedBy(filename: string, privateKey: KeyObject): {
+  path: string;
+  policyHash: string | null | undefined;
+} {
+  const path = writeConstitution(filename);
+  const signed = signConstitution(loadConstitution(path), privateKey, "author@sanna.dev");
+  saveConstitution(signed, path);
+  return { path, policyHash: signed.policy_hash };
+}
+
+function writeOperatorFixture() {
+  const author = writeNamedKeypair("author");
+  const operator = writeNamedKeypair("operator");
+  const { path: constitutionPath, policyHash } = writeConstitutionSignedBy(
+    "operator-constitution.yaml",
+    author.privateKey,
+  );
+  const dbPath = join(tmpDir, "operator-receipts.db");
+  const config: SannaMCPConfig = {
+    signingKeyPath: operator.keyPath,
+    publicKeyPath: author.pubPath,
+    constitutionPath,
+    dbPath,
+  };
+  return { author, operator, constitutionPath, policyHash, dbPath, config };
+}
+
+/** Raw Ed25519 check of receipt_sig_v1, independent of the server and verifier. */
+function independentlyVerifyReceiptSignature(
+  receipt: Record<string, any>,
+  publicKey: KeyObject,
+): boolean {
+  const sigBlock = receipt.receipt_signature;
+  if (!sigBlock || typeof sigBlock.signature !== "string") return false;
+  const signable = structuredClone(receipt);
+  signable.receipt_signature = { ...sigBlock, signature: "" };
+  const data = Buffer.from(canonicalize(signable), "utf-8");
+  return nodeVerify(null, data, publicKey, Buffer.from(sigBlock.signature, "base64"));
+}
+
+async function callGenerateReceipt(
+  config: SannaMCPConfig,
+  extraArgs: Record<string, unknown> = {},
+): Promise<any> {
+  const { client, cleanup } = await createTestClient(config);
+  try {
+    return await client.callTool({
+      name: "sanna_generate_receipt",
+      arguments: {
+        query: "What is the policy?",
+        response: "The policy states rules about testing.",
+        context: "Policy details about testing.",
+        ...extraArgs,
+      },
+    });
+  } finally {
+    await cleanup();
+  }
+}
+
+function expectRefusedWithoutReceipt(result: any, dbPath: string): void {
+  expect(result.isError).toBe(true);
+  const text = (result.content as any)[0].text as string;
+  expect(text).not.toContain("receipt_signature");
+  expect(text).not.toContain("receipt_id");
+  // No receipt may be persisted for a refused operator-signing request.
+  expect(existsSync(dbPath)).toBe(false);
+}
+
+describe("sanna_generate_receipt operator signing trust", () => {
+  it("signs with the pinned operator key after verifying the pinned constitution", async () => {
+    const fx = writeOperatorFixture();
+    const result = await callGenerateReceipt(fx.config);
+    expect(result.isError).toBeFalsy();
+    const receipt = JSON.parse((result.content as any)[0].text);
+
+    expect(receipt.receipt_signature).toBeDefined();
+    expect(receipt.receipt_signature.scheme).toBe("receipt_sig_v1");
+    expect(receipt.receipt_signature.key_id).toBe(getKeyId(fx.operator.publicKey));
+    expect(receipt.receipt_signature.key_id).not.toBe(getKeyId(fx.author.publicKey));
+
+    // Independent raw Ed25519 verification against the operator public key.
+    expect(independentlyVerifyReceiptSignature(receipt, fx.operator.publicKey)).toBe(true);
+    expect(independentlyVerifyReceiptSignature(receipt, fx.author.publicKey)).toBe(false);
+
+    // Core verifier agrees on the signature.
+    const verification = verifyReceipt(receipt, fx.operator.publicKey);
+    expect(verification.checks_performed).toContain("signature");
+    expect(verification.errors.filter((e) => /signature/i.test(e))).toEqual([]);
+
+    // Receipt binds the verified, pinned constitution.
+    expect(receipt.constitution_ref.policy_hash).toBe(fx.policyHash);
+    expect(receipt.constitution_ref.document_id).toContain("test-agent");
+  });
+
+  it("accepts per-request paths identical to the pinned configuration", async () => {
+    const fx = writeOperatorFixture();
+    const result = await callGenerateReceipt(fx.config, {
+      constitution_path: fx.constitutionPath,
+      public_key_path: fx.author.pubPath,
+    });
+    expect(result.isError).toBeFalsy();
+    const receipt = JSON.parse((result.content as any)[0].text);
+    expect(independentlyVerifyReceiptSignature(receipt, fx.operator.publicKey)).toBe(true);
+  });
+
+  it("refuses a conflicting per-request constitution_path", async () => {
+    const fx = writeOperatorFixture();
+    const caller = writeNamedKeypair("caller");
+    const { path: callerConstitution } = writeConstitutionSignedBy(
+      "caller-constitution.yaml",
+      caller.privateKey,
+    );
+    const result = await callGenerateReceipt(fx.config, {
+      constitution_path: callerConstitution,
+    });
+    expectRefusedWithoutReceipt(result, fx.dbPath);
+  });
+
+  it("refuses a conflicting per-request public_key_path", async () => {
+    const fx = writeOperatorFixture();
+    const caller = writeNamedKeypair("caller");
+    const result = await callGenerateReceipt(fx.config, {
+      public_key_path: caller.pubPath,
+    });
+    expectRefusedWithoutReceipt(result, fx.dbPath);
+  });
+
+  it("refuses a caller constitution + caller key pair that verify each other", async () => {
+    const fx = writeOperatorFixture();
+    const caller = writeNamedKeypair("caller");
+    const { path: callerConstitution } = writeConstitutionSignedBy(
+      "caller-constitution.yaml",
+      caller.privateKey,
+    );
+    const result = await callGenerateReceipt(fx.config, {
+      constitution_path: callerConstitution,
+      public_key_path: caller.pubPath,
+    });
+    expectRefusedWithoutReceipt(result, fx.dbPath);
+  });
+
+  it("refuses blank per-request trust paths", async () => {
+    const fx = writeOperatorFixture();
+    for (const extra of [
+      { constitution_path: "" },
+      { public_key_path: "   " },
+      { constitution_path: null },
+    ]) {
+      const result = await callGenerateReceipt(fx.config, extra);
+      expectRefusedWithoutReceipt(result, fx.dbPath);
+    }
+  });
+
+  it("refuses a caller-selected signing_key_path even when operator signing is configured", async () => {
+    const fx = writeOperatorFixture();
+    const caller = writeNamedKeypair("caller");
+    for (const keyPath of [caller.keyPath, fx.operator.keyPath]) {
+      const result = await callGenerateReceipt(fx.config, { signing_key_path: keyPath });
+      expectRefusedWithoutReceipt(result, fx.dbPath);
+    }
+  });
+
+  it("refuses when the trusted author key is missing or blank", async () => {
+    const fx = writeOperatorFixture();
+    for (const publicKeyPath of [undefined, "", "   "]) {
+      const config: SannaMCPConfig = { ...fx.config, publicKeyPath };
+      const result = await callGenerateReceipt(config);
+      expectRefusedWithoutReceipt(result, fx.dbPath);
+    }
+  });
+
+  it("does not let a caller supply the missing trusted author key", async () => {
+    const fx = writeOperatorFixture();
+    const config: SannaMCPConfig = { ...fx.config, publicKeyPath: undefined };
+    const result = await callGenerateReceipt(config, {
+      public_key_path: fx.author.pubPath,
+    });
+    expectRefusedWithoutReceipt(result, fx.dbPath);
+  });
+
+  it("refuses when the pinned constitution is missing or blank", async () => {
+    const fx = writeOperatorFixture();
+    for (const constitutionPath of [undefined, "", "   "]) {
+      const config: SannaMCPConfig = { ...fx.config, constitutionPath };
+      const result = await callGenerateReceipt(config);
+      expectRefusedWithoutReceipt(result, fx.dbPath);
+    }
+  });
+
+  it("does not let a caller supply the missing pinned constitution", async () => {
+    const fx = writeOperatorFixture();
+    const config: SannaMCPConfig = { ...fx.config, constitutionPath: undefined };
+    const result = await callGenerateReceipt(config, {
+      constitution_path: fx.constitutionPath,
+    });
+    expectRefusedWithoutReceipt(result, fx.dbPath);
+  });
+
+  it("refuses when the configured operator signer path is blank", async () => {
+    const fx = writeOperatorFixture();
+    for (const signingKeyPath of ["", "   "]) {
+      const config: SannaMCPConfig = { ...fx.config, signingKeyPath };
+      const result = await callGenerateReceipt(config);
+      expectRefusedWithoutReceipt(result, fx.dbPath);
+    }
+  });
+
+  it("refuses an unsigned pinned constitution", async () => {
+    const fx = writeOperatorFixture();
+    const unsignedPath = writeConstitution("unsigned-pinned.yaml");
+    const config: SannaMCPConfig = { ...fx.config, constitutionPath: unsignedPath };
+    const result = await callGenerateReceipt(config);
+    expectRefusedWithoutReceipt(result, fx.dbPath);
+  });
+
+  it("refuses a pinned constitution signed by a key other than the trusted author", async () => {
+    const fx = writeOperatorFixture();
+    const other = writeNamedKeypair("other-author");
+    const { path: otherPath } = writeConstitutionSignedBy("other-signed.yaml", other.privateKey);
+    const config: SannaMCPConfig = { ...fx.config, constitutionPath: otherPath };
+    const result = await callGenerateReceipt(config);
+    expectRefusedWithoutReceipt(result, fx.dbPath);
+  });
+
+  it("refuses a pinned constitution modified after signing", async () => {
+    const fx = writeOperatorFixture();
+    const original = readFileSync(fx.constitutionPath, "utf-8");
+    const tampered = original.replace(
+      "Must not access external systems",
+      "May access any external system",
+    );
+    expect(tampered).not.toBe(original);
+    writeFileSync(fx.constitutionPath, tampered, "utf-8");
+    const result = await callGenerateReceipt(fx.config);
+    expectRefusedWithoutReceipt(result, fx.dbPath);
+  });
+
+  it("refuses when the pinned operator signer key cannot be loaded", async () => {
+    const fx = writeOperatorFixture();
+    const config: SannaMCPConfig = {
+      ...fx.config,
+      signingKeyPath: join(tmpDir, "does-not-exist.key"),
+    };
+    const result = await callGenerateReceipt(config);
+    expectRefusedWithoutReceipt(result, fx.dbPath);
+  });
+
+  it("preserves unsigned inspection with caller-supplied constitution and key", async () => {
+    const author = writeNamedKeypair("inspect-author");
+    const { path: constitutionPath, policyHash } = writeConstitutionSignedBy(
+      "inspect-constitution.yaml",
+      author.privateKey,
+    );
+    const result = await callGenerateReceipt(
+      {},
+      { constitution_path: constitutionPath, public_key_path: author.pubPath },
+    );
+    expect(result.isError).toBeFalsy();
+    const receipt = JSON.parse((result.content as any)[0].text);
+    expect(receipt.receipt_id).toBeTruthy();
+    expect(receipt.receipt_signature).toBeUndefined();
+    expect(receipt.constitution_ref.policy_hash).toBe(policyHash);
+  });
+
+  it("unsigned inspection still rejects a constitution that fails caller key verification", async () => {
+    const author = writeNamedKeypair("inspect-author");
+    const other = writeNamedKeypair("inspect-other");
+    const { path: constitutionPath } = writeConstitutionSignedBy(
+      "inspect-constitution.yaml",
+      author.privateKey,
+    );
+    const result = await callGenerateReceipt(
+      {},
+      { constitution_path: constitutionPath, public_key_path: other.pubPath },
+    );
+    expect(result.isError).toBe(true);
+  });
+});
+
+describe("operator round trip: sanna_generate_receipt -> sanna_verify_receipt", () => {
+  async function verifyThroughTool(
+    config: SannaMCPConfig,
+    receiptJson: string,
+    extraArgs: Record<string, unknown> = {},
+  ): Promise<any> {
+    const { client, cleanup } = await createTestClient(config);
+    try {
+      return await client.callTool({
+        name: "sanna_verify_receipt",
+        arguments: { receipt_json: receiptJson, ...extraArgs },
+      });
+    } finally {
+      await cleanup();
+    }
+  }
+
+  it("verifies an operator-signed receipt by default with the pinned operator key, not the author key", async () => {
+    const fx = writeOperatorFixture();
+    expect(getKeyId(fx.operator.publicKey)).not.toBe(getKeyId(fx.author.publicKey));
+
+    const generated = await callGenerateReceipt(fx.config);
+    expect(generated.isError).toBeFalsy();
+    const receiptJson = (generated.content as any)[0].text as string;
+
+    const result = await verifyThroughTool(fx.config, receiptJson);
+    expect(result.isError).toBeFalsy();
+    const data = JSON.parse((result.content as any)[0].text);
+    expect(data.checks_performed).toContain("signature");
+    expect(data.errors).toEqual([]);
+    expect(data.valid).toBe(true);
+  });
+
+  it("preserves explicit public-key inspection in signing mode", async () => {
+    const fx = writeOperatorFixture();
+    const generated = await callGenerateReceipt(fx.config);
+    const receiptJson = (generated.content as any)[0].text as string;
+
+    const withOperator = JSON.parse(
+      ((await verifyThroughTool(fx.config, receiptJson, {
+        public_key_path: fx.operator.pubPath,
+      })).content as any)[0].text,
+    );
+    expect(withOperator.checks_performed).toContain("signature");
+    expect(withOperator.valid).toBe(true);
+
+    const withAuthor = JSON.parse(
+      ((await verifyThroughTool(fx.config, receiptJson, {
+        public_key_path: fx.author.pubPath,
+      })).content as any)[0].text,
+    );
+    expect(withAuthor.checks_performed).toContain("signature");
+    expect(withAuthor.valid).toBe(false);
+  });
+
+  it("detects tampering of an operator-signed receipt with the default operator key", async () => {
+    const fx = writeOperatorFixture();
+    const generated = await callGenerateReceipt(fx.config);
+    const receipt = JSON.parse((generated.content as any)[0].text);
+    receipt.receipt_signature.signed_by = "someone-else";
+
+    const data = JSON.parse(
+      ((await verifyThroughTool(fx.config, JSON.stringify(receipt))).content as any)[0].text,
+    );
+    expect(data.checks_performed).toContain("signature");
+    expect(data.valid).toBe(false);
+  });
+
+  it("keeps the legacy config.publicKeyPath default in unsigned mode", async () => {
+    const { keyPath, pubPath } = writeKeypair();
+    const receipt = generateReceipt({
+      correlation_id: "sanna-test-legacy-default",
+      inputs: { query: "test" },
+      outputs: { response: "test" },
+      checks: [],
+    });
+    signReceipt(receipt as unknown as Record<string, unknown>, loadPrivateKey(keyPath), "test");
+
+    const data = JSON.parse(
+      ((await verifyThroughTool({ publicKeyPath: pubPath }, JSON.stringify(receipt))).content as any)[0].text,
+    );
+    expect(data.checks_performed).toContain("signature");
+    expect(data.valid).toBe(true);
   });
 });
 
