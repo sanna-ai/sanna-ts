@@ -15,6 +15,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -37,11 +38,11 @@ import {
   getKeyId,
   LocalSQLiteSink,
 } from "@sanna-ai/core";
-import type { CheckResult, Constitution, KeyObject } from "@sanna-ai/core";
+import type { Constitution, KeyObject } from "@sanna-ai/core";
 
 import { SannaGateway } from "../src/gateway.js";
 import { loadGatewayConfig } from "../src/config.js";
-import { computeInputHash, computeReasoningHash } from "../src/receipt-v2.js";
+import { computeInputHash } from "../src/receipt-v2.js";
 
 const ECHO_SERVER = resolve(import.meta.dirname, "fixtures/echo-server.ts");
 const TSX_LOADER = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
@@ -184,13 +185,17 @@ function expectSignedUnderPolicy(receipt: R, setup: Setup): void {
   expect(linkage.verdict, linkage.errors.join("; ")).toBe("verified");
 }
 
-/** The signed triad's reasoning hash covers exactly the checks the receipt records. */
-function expectTriadMatches(receipt: R, setup: Setup, tool: string, args: R): void {
+/**
+ * The signed triad: input/action over the forwarded args, and reasoning_hash
+ * the raw UTF-8 SHA-256 of the `_justification` (spec §7.2), recomputed here
+ * independently of the gateway's helpers.
+ */
+function expectTriadMatches(receipt: R, tool: string, args: R, justification?: string): void {
   const triad = ((receipt.extensions as R)["com.sanna.gateway"] as R).receipt_triad as R;
   expect(triad.input_hash).toBe(computeInputHash(tool, args));
-  const decision = evaluateAuthority(tool, args, setup.constitution);
+  expect(triad.action_hash).toBe(triad.input_hash);
   expect(triad.reasoning_hash).toBe(
-    computeReasoningHash(decision, receipt.checks as CheckResult[], undefined),
+    createHash("sha256").update(Buffer.from(justification ?? "", "utf-8")).digest("hex"),
   );
 }
 
@@ -212,15 +217,28 @@ describe("gateway coherence checks and invariants_scope", () => {
     const setup = writeSetup();
     const client = await start(setup);
     const args = { text: "Your meeting room is booked for Thursday" };
+    const justification = "Confirming the planning team reservation";
 
-    const response = await client.callTool({ name: "echo_echo", arguments: args });
+    const response = await client.callTool({
+      name: "echo_echo",
+      arguments: { ...args, _justification: justification },
+    });
     const summary = JSON.parse(
       (response.content as Array<{ text?: string }>).find((c) => c.text?.includes("_sanna_receipt"))!.text!,
     )._sanna_receipt;
 
     const receipt = persistedCallReceipt();
     expectSignedUnderPolicy(receipt, setup);
-    expectTriadMatches(receipt, setup, "echo", args);
+    // input/action cover the forwarded args (no _justification); reasoning
+    // is the raw digest of the justification, whose text is not recorded.
+    expectTriadMatches(receipt, "echo", args, justification);
+    expect(summary.receipt_triad).toEqual(
+      ((receipt.extensions as R)["com.sanna.gateway"] as R).receipt_triad,
+    );
+    const serialized = JSON.stringify(receipt);
+    expect(serialized).not.toContain(justification);
+    expect(serialized).not.toContain("_justification");
+    expect(serialized).not.toContain("reservation");
 
     // Only checks whose inputs the gateway observes are recorded: C2 / C5
     // against the loaded policy and C4 over the observed output. C1 / C3
@@ -296,7 +314,7 @@ describe("gateway coherence checks and invariants_scope", () => {
     const receipt = persistedCallReceipt();
     expect(receipt.receipt_id).toBe(body.receipt_id);
     expectSignedUnderPolicy(receipt, setup);
-    expectTriadMatches(receipt, setup, "echo", args);
+    expectTriadMatches(receipt, "echo", args);
 
     expect(receipt.invariants_scope).toBe("authority_only");
     expect(receipt.checks).toEqual([]);
@@ -329,7 +347,7 @@ describe("gateway coherence checks and invariants_scope", () => {
 
     const receipt = persistedCallReceipt();
     expectSignedUnderPolicy(receipt, setup);
-    expectTriadMatches(receipt, setup, "echo", args);
+    expectTriadMatches(receipt, "echo", args);
 
     const c2 = (receipt.checks as R[]).find((c) => c.check_id === "C2")!;
     expect(c2.passed).toBe(false);

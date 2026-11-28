@@ -65,7 +65,7 @@ import { deliverTokenViaWebhook } from "./webhook.js";
 import { deliverTokenToFile } from "./file-delivery.js";
 import {
   computeInputHash,
-  computeReasoningHash,
+  computeJustificationHash,
   buildReceiptTriad,
 } from "./receipt-v2.js";
 import type { ReceiptTriad } from "./receipt-v2.js";
@@ -665,8 +665,13 @@ export class SannaGateway {
     //    buildGatewayReceiptContent in _buildReceipt)
     const processedArgs = cleanArgs;
 
-    // d. Compute input hash for receipt triad
-    const inputHash = computeInputHash(parsed.tool, processedArgs);
+    // d. Receipt Triad: one per call. reasoning_hash is the raw UTF-8
+    //    SHA-256 of the extracted _justification (spec §7.2), independent of
+    //    the decision and of the checks a receipt records.
+    const triad = buildReceiptTriad(
+      computeInputHash(parsed.tool, processedArgs),
+      computeJustificationHash(justification),
+    );
 
     // e. Evaluate authority
     const authorityDecision = evaluateAuthority(
@@ -707,16 +712,6 @@ export class SannaGateway {
       };
     }
 
-    // Receipt Triad for a receipt carrying exactly `checks`, so the reasoning
-    // hash always covers the check results that receipt records. Receipts
-    // emitted before forwarding have no observed output: no checks run for
-    // them and they are authority-only (spec 2.16.2 / 2.16.3).
-    const triadFor = (checks: CheckResult[]): ReceiptTriad =>
-      buildReceiptTriad(
-        inputHash,
-        computeReasoningHash(effectiveDecision, checks, justification),
-      );
-
     // g. Execute based on decision
     let toolResult: ToolCallResult | null = null;
     let wasAllowed = false;
@@ -724,7 +719,6 @@ export class SannaGateway {
     switch (effectiveDecision.decision) {
       case "halt": {
         // DENY — do not forward
-        const triad = triadFor([]);
         const receipt = this._buildReceipt(
           parsed.tool,
           processedArgs,
@@ -770,7 +764,6 @@ export class SannaGateway {
               this._constitution.identity?.agent_name ?? "unknown",
             );
 
-            const triad = triadFor([]);
             const receipt = this._buildReceipt(
               parsed.tool,
               processedArgs,
@@ -972,7 +965,6 @@ export class SannaGateway {
           ]);
 
     // j. Generate receipt with triad
-    const triad = triadFor(checkResults);
     const receipt = this._buildReceipt(
       parsed.tool,
       processedArgs,
