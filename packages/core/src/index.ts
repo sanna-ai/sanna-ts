@@ -50,7 +50,6 @@ export {
   verifyConstitutionSignature,
   listV1UnboundControls,
   computeFileContentHash,
-  computeConstitutionHash,
   signConstitution,
   saveConstitution,
   computeConstitutionHash,
