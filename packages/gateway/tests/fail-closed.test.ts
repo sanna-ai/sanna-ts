@@ -5,6 +5,13 @@ import { tmpdir } from "node:os";
 import yaml from "js-yaml";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import {
+  generateKeypair,
+  exportPublicKeyPem,
+  loadConstitution,
+  signConstitution,
+  saveConstitution,
+} from "@sanna-ai/core";
 import type { Receipt, ReceiptSink, SinkResult } from "@sanna-ai/core";
 
 import { SannaGateway } from "../src/gateway.js";
@@ -63,7 +70,10 @@ function makeConstitutionYaml(): string {
 function makeConfig(): GatewayConfig {
   return {
     listen: { transport: "stdio" },
-    constitution: { path: join(tmpDir, "constitution.yaml") },
+    constitution: {
+      path: join(tmpDir, "constitution.yaml"),
+      public_key_path: join(tmpDir, "author-public.pem"),
+    },
     enforcement: { mode: "enforced", default_policy: "allow" },
     downstreams: [{ name: "echo", command: "npx", args: ["tsx", ECHO_SERVER] }],
   };
@@ -93,7 +103,16 @@ async function startGateway(
 
 beforeEach(() => {
   tmpDir = mkdtempSync(join(tmpdir(), "sanna-gw-fc-test-"));
-  writeFileSync(join(tmpDir, "constitution.yaml"), makeConstitutionYaml());
+  // Enforced startup authenticates the policy: sign it with an author key
+  // and trust that key via constitution.public_key_path.
+  const constitutionPath = join(tmpDir, "constitution.yaml");
+  writeFileSync(constitutionPath, makeConstitutionYaml());
+  const author = generateKeypair();
+  saveConstitution(
+    signConstitution(loadConstitution(constitutionPath), author.privateKey, "test-author"),
+    constitutionPath,
+  );
+  writeFileSync(join(tmpDir, "author-public.pem"), exportPublicKeyPem(author.publicKey));
 });
 
 afterEach(async () => {

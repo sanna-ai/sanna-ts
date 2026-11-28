@@ -9,6 +9,9 @@ import {
   generateKeypair,
   exportPrivateKeyPem,
   exportPublicKeyPem,
+  loadConstitution,
+  signConstitution,
+  saveConstitution,
 } from "@sanna-ai/core";
 import type { Receipt, ReceiptSink, SinkResult } from "@sanna-ai/core";
 
@@ -63,11 +66,27 @@ function makeConstitutionYaml(overrides?: Record<string, unknown>): string {
   });
 }
 
+/**
+ * Sign the fixture constitution in tmpDir with a fresh author key and write
+ * that key as the trusted author public key (constitution.public_key_path in
+ * makeConfig), so enforced startup authenticates a genuinely signed policy.
+ */
+function signFixtureConstitution(): void {
+  const constitutionPath = join(tmpDir, "constitution.yaml");
+  const author = generateKeypair();
+  saveConstitution(
+    signConstitution(loadConstitution(constitutionPath), author.privateKey, "test-author"),
+    constitutionPath,
+  );
+  writeFileSync(join(tmpDir, "author-public.pem"), exportPublicKeyPem(author.publicKey));
+}
+
 function makeConfig(overrides?: Partial<GatewayConfig>): GatewayConfig {
   return {
     listen: { transport: "stdio" },
     constitution: {
       path: join(tmpDir, "constitution.yaml"),
+      public_key_path: join(tmpDir, "author-public.pem"),
     },
     enforcement: {
       mode: "enforced",
@@ -87,6 +106,7 @@ function makeConfig(overrides?: Partial<GatewayConfig>): GatewayConfig {
 async function createTestClient(
   config: GatewayConfig,
 ): Promise<{ client: Client; gateway: SannaGateway }> {
+  signFixtureConstitution();
   const gw = new SannaGateway(config);
   gateway = gw;
   await gw.start();
@@ -497,6 +517,7 @@ async function createTestClientWithSink(
   config: GatewayConfig,
   sink: ReceiptSink,
 ): Promise<{ client: Client; gateway: SannaGateway }> {
+  signFixtureConstitution();
   const gw = new SannaGateway(config, sink);
   gateway = gw;
   await gw.start();

@@ -913,7 +913,9 @@ describe("constitution_ref on actual gateway call / manifest / anomaly receipts"
 
   it.each([
     ["author key configured: verified", "author", "enforced", true, "verified"],
-    ["no author key configured: not checked", "none", "enforced", null, "mismatched"],
+    // Enforced mode requires a trusted author key, so "not checked" is only
+    // reachable in an explicit development mode.
+    ["no author key configured (advisory): not checked", "none", "advisory", null, "mismatched"],
     ["unrelated author key configured (advisory): verification failed", "other", "advisory", false, "mismatched"],
   ] as const)(
     "signed constitution, %s",
@@ -948,11 +950,12 @@ describe("constitution_ref on actual gateway call / manifest / anomaly receipts"
     30_000,
   );
 
-  it("unsigned constitution (supported config, no author key): computed policy_hash, no_signature, no authorship claimed", async () => {
+  it("unsigned constitution (explicit advisory, no author key): computed policy_hash, no_signature, no authorship claimed", async () => {
     const setup = writeGatewayYaml({
       authorityBoundaries: SUPPRESS_ECHO,
       unsigned: true,
       configuredAuthorKey: "none",
+      mode: "advisory",
     });
     const records = await recordSession(setup);
 
@@ -1109,6 +1112,7 @@ function programmaticConfig(
     listen: { transport: "stdio" },
     constitution: {
       path: join(tmpDir, "constitution.yaml"),
+      public_key_path: join(tmpDir, "author-public.pem"),
       signing_key_path: join(tmpDir, "private.pem"),
     },
     enforcement: { mode: "enforced", default_policy: "allow" },

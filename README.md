@@ -113,6 +113,7 @@ Minimum `gateway.yaml`:
 gateway:
   constitution:
     path: ./constitution.yaml
+    public_key_path: ~/.sanna/keys/<key-id>.pub  # author key from `sanna keygen`; required when enforced
   enforcement:
     mode: enforced
     default_policy: deny

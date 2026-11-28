@@ -15,7 +15,8 @@ import crypto, { type KeyObject } from "node:crypto";
 
 import {
   loadConstitution,
-  verifyConstitutionSignature,
+  ConstitutionApprovalError,
+  computeConstitutionRevision,
   buildReceiptConstitutionRef,
   computeConstitutionHash,
   evaluateAuthority,
@@ -36,10 +37,15 @@ import type {
   CheckResult,
   ReceiptSink,
   ContentMode,
+  ConstitutionRevision,
 } from "@sanna-ai/core";
 
 import type { GatewayConfig, DownstreamConfig, CallReceiptPrivacy } from "./config.js";
-import { resolveToolPolicy, resolveReceiptPrivacySettings } from "./config.js";
+import {
+  resolveToolPolicy,
+  resolveReceiptPrivacySettings,
+  GatewayConfigError,
+} from "./config.js";
 import { DownstreamConnection } from "./downstream.js";
 import type { ToolInfo, ToolCallResult } from "./downstream.js";
 import { EscalationStore } from "./escalation.js";
@@ -115,10 +121,8 @@ export class SannaGateway {
   private _constitution!: Constitution;
   private _signingKey: KeyObject | null = null;
   private _publicKey: KeyObject | null = null;
-  // constitution_ref for every gateway-generated receipt (calls, primary and
-  // FAIL session_manifest, invocation_anomaly), built once in start() from
-  // the loaded constitution and the configured author key. See
-  // _buildConstitutionRef.
+  // constitution_ref for every gateway-generated receipt, built once in
+  // start(). See _buildConstitutionRef.
   private _constitutionRef: Record<string, unknown> | null = null;
   private _receiptStore: ReceiptStore | null = null;
   private _receiptSink: ReceiptSink | null = null;
@@ -176,40 +180,34 @@ export class SannaGateway {
     // 1. Load constitution
     this._constitution = loadConstitution(this._config.constitution.path);
 
-    // 2. Load keys
-    if (this._config.constitution.signing_key_path) {
-      this._signingKey = loadPrivateKey(
-        this._config.constitution.signing_key_path,
-      );
+    // 2. Keys: rebuilt on every start so no trust or signing config carries
+    // over from a previous one. A configured author key that cannot be loaded
+    // is a config error in every mode (never treated as "no key configured").
+    const { signing_key_path, public_key_path } = this._config.constitution;
+    this._signingKey = null;
+    this._publicKey = null;
+    if (signing_key_path) {
+      this._signingKey = loadPrivateKey(signing_key_path);
     }
-    if (this._config.constitution.public_key_path) {
-      this._publicKey = loadPublicKey(
-        this._config.constitution.public_key_path,
-      );
-    }
-
-    // 2b. Verify constitution signature
-    if (this._publicKey) {
-      const sigValid = verifyConstitutionSignature(
-        this._constitution,
-        this._publicKey,
-      );
-      if (!sigValid) {
-        if (this._config.enforcement.mode === "enforced") {
-          throw new Error(
-            "Constitution signature verification failed (enforced mode requires valid signature)",
-          );
-        }
-        process.stderr.write(
-          "[sanna-gateway] WARNING: Constitution signature verification failed\n",
+    if (public_key_path) {
+      try {
+        this._publicKey = loadPublicKey(public_key_path);
+      } catch (err) {
+        throw new GatewayConfigError(
+          `constitution.public_key_path '${public_key_path}' could not be loaded as an ` +
+            `Ed25519 public key: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
-    // If no public key configured, skip signature verification (opt-in feature)
 
-    // 2c. Receipt constitution_ref for the policy actually running, from the
-    // in-memory constitution and key loaded above (no second file read).
+    // 2b. Authenticate the running policy BEFORE any receipt store,
+    // escalation store or downstream is created.
     this._constitutionRef = this._buildConstitutionRef();
+    const revision = this._authenticatePolicy(this._constitutionRef);
+    const policyState = revision
+      ? `authenticated (${revision.signature_scheme}, author ${revision.author_key_id.slice(0, 16)}, ` +
+        `revision ${revision.revision_digest.slice(0, 16)})`
+      : "unauthenticated";
 
     // 3. Receipt store / sink
     if (this._config.receipts?.store_path) {
@@ -342,8 +340,73 @@ export class SannaGateway {
 
     process.stderr.write(
       `[sanna-gateway] started: ${this._downstreams.size} downstreams, ` +
-      `${this._allTools.length} tools, mode=${this._config.enforcement.mode}\n`,
+      `${this._allTools.length} tools, mode=${this._config.enforcement.mode}, ` +
+      `policy=${policyState}\n`,
     );
+  }
+
+  /**
+   * Startup policy gate. Any mode other than explicit "advisory" /
+   * "permissive" requires constitution.public_key_path and a
+   * constitution_sig_v2 author signature verifying under it
+   * (computeConstitutionRevision), and throws otherwise. Advisory /
+   * permissive always start and warn; receipts record what `ref` (from
+   * buildReceiptConstitutionRef) established. Returns the authenticated
+   * revision, or null.
+   */
+  private _authenticatePolicy(ref: Record<string, unknown>): ConstitutionRevision | null {
+    const mode = this._config.enforcement.mode;
+    const enforced = mode !== "advisory" && mode !== "permissive";
+    const fix =
+      "Sign it with `sanna sign <constitution> --private-key <author-key>` and set " +
+      "constitution.public_key_path to the author's public key, or set enforcement.mode " +
+      "to 'advisory' or 'permissive' explicitly to run an unauthenticated policy.";
+    if (enforced && !this._publicKey) {
+      throw new GatewayConfigError(
+        `enforcement.mode '${mode}' requires constitution.public_key_path (the trusted ` +
+          `constitution author's Ed25519 public key). ${fix}`,
+      );
+    }
+
+    let problem: string;
+    switch (ref.signature_verified) {
+      case "no_signature":
+        problem = "Constitution signature verification failed: the constitution is unsigned.";
+        break;
+      case null:
+        problem = "No constitution.public_key_path is configured; the author signature was not checked.";
+        break;
+      case false:
+        problem = "Constitution signature verification failed under constitution.public_key_path.";
+        break;
+      default:
+        try {
+          const rev = computeConstitutionRevision(this._constitution, this._publicKey!);
+          if (
+            ref.scheme !== rev.signature_scheme ||
+            ref.key_id !== rev.author_key_id ||
+            ref.policy_hash !== rev.policy_hash
+          ) {
+            throw new Error(
+              "Receipt constitution_ref does not match the authenticated constitution revision",
+            );
+          }
+          return rev;
+        } catch (err) {
+          if (!(err instanceof ConstitutionApprovalError)) throw err;
+          problem =
+            `The author signature verifies (scheme '${String(ref.scheme)}') but does not ` +
+            `authenticate the exact active revision: ${err.message} Legacy ` +
+            "constitution_sig_v1 signatures remain valid for archival verification only.";
+        }
+    }
+
+    if (enforced) throw new Error(`${problem} Enforced mode refuses to start. ${fix}`);
+    process.stderr.write(
+      `[sanna-gateway] WARNING: ${problem} Running in ${mode} mode without an authenticated ` +
+        `revision (receipts record signature_verified=${JSON.stringify(ref.signature_verified)}).\n`,
+    );
+    return null;
   }
 
   /**
@@ -1037,26 +1100,12 @@ export class SannaGateway {
   }
 
   /**
-   * constitution_ref (spec 2.6) for the constitution this gateway is actually
-   * running, built by core's buildReceiptConstitutionRef -- the same helper
-   * the MCP server uses -- so every gateway receipt carries the exact
-   * author-signature reference (signature, key_id, signed_by, signed_at,
-   * scheme) that verifyReceiptRevisionLinkage compares.
-   *
-   * signature_verified is the trusted-author result for the in-memory
-   * constitution under the configured public key (the same check start()
-   * runs): true / false when a key is configured, null when none is (not
-   * checked), "no_signature" for an unsigned constitution. It is never
-   * upgraded or downgraded relative to that check.
-   *
-   * policy_hash: a stored policy_hash is always carried verbatim (a signed
-   * constitution's hash is what its signature covers; it is never
-   * recomputed). Only an unsigned constitution with no stored policy_hash
-   * gets core's computeConstitutionHash of the running policy, while still
-   * stating "no_signature", so its receipts name the policy they enforced
-   * without claiming any authorship. A signed constitution with no stored
-   * policy_hash is left as the helper reports it (no digest is substituted
-   * for one the signature would have to cover).
+   * constitution_ref (spec 2.6) for the running constitution via core's
+   * buildReceiptConstitutionRef under the configured author key:
+   * signature_verified is true / false, null (no key, not checked) or
+   * "no_signature". A stored policy_hash is carried verbatim; only an
+   * unsigned constitution without one gets computeConstitutionHash of the
+   * running policy, still marked "no_signature".
    */
   private _buildConstitutionRef(): Record<string, unknown> {
     const c = this._constitution;

@@ -40,6 +40,10 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
   generateKeypair,
   exportPrivateKeyPem,
+  exportPublicKeyPem,
+  loadConstitution,
+  signConstitution,
+  saveConstitution,
   computeFingerprints,
   verifyReceipt,
 } from "@sanna-ai/core";
@@ -168,6 +172,22 @@ async function createTestClientWithSink(
   return { client, gateway: gw };
 }
 
+/**
+ * Write the fixture constitution signed by a separate author key (enforced
+ * startup authenticates it) and return the trusted author public key path.
+ */
+function writeSignedConstitution(constitutionPath: string): string {
+  writeFileSync(constitutionPath, makeConstitutionYaml());
+  const author = generateKeypair();
+  saveConstitution(
+    signConstitution(loadConstitution(constitutionPath), author.privateKey, "test-author"),
+    constitutionPath,
+  );
+  const authorPubPath = join(tmpDir, "author-public.pem");
+  writeFileSync(authorPubPath, exportPublicKeyPem(author.publicKey));
+  return authorPubPath;
+}
+
 beforeEach(() => {
   tmpDir = mkdtempSync(join(tmpdir(), "sanna-gw-san848-"));
 });
@@ -191,11 +211,12 @@ interface ThreeDispositions {
 
 async function driveThreeDispositions(): Promise<ThreeDispositions> {
   const constitutionPath = join(tmpDir, "constitution.yaml");
-  writeFileSync(constitutionPath, makeConstitutionYaml());
+  // Enforced startup requires an authenticated policy: the constitution is
+  // signed by a separate author key, trusted via public_key_path.
+  const authorPubPath = writeSignedConstitution(constitutionPath);
 
-  // Signing key only (no public_key_path): exercises receipt signing
-  // without also invoking constitution-signature verification, which is
-  // out of scope here. The in-memory publicKey is used directly below.
+  // Receipt-signing key (distinct from the author key). The in-memory
+  // publicKey is used directly below to verify receipt signatures.
   const { privateKey, publicKey } = generateKeypair();
   const privKeyPath = join(tmpDir, "private.pem");
   writeFileSync(privKeyPath, exportPrivateKeyPem(privateKey));
@@ -204,6 +225,7 @@ async function driveThreeDispositions(): Promise<ThreeDispositions> {
     listen: { transport: "stdio" },
     constitution: {
       path: constitutionPath,
+      public_key_path: authorPubPath,
       signing_key_path: privKeyPath,
     },
     enforcement: { mode: "enforced", default_policy: "allow" },
@@ -338,7 +360,7 @@ describe("SAN-848: gateway Receipt Triad placement + fingerprint coverage", () =
 
   it("redaction-enabled: a redacted gateway receipt still passes its own fingerprint recomputation", async () => {
     const constitutionPath = join(tmpDir, "constitution.yaml");
-    writeFileSync(constitutionPath, makeConstitutionYaml());
+    const authorPubPath = writeSignedConstitution(constitutionPath);
 
     const { privateKey, publicKey } = generateKeypair();
     const privKeyPath = join(tmpDir, "private.pem");
@@ -348,6 +370,7 @@ describe("SAN-848: gateway Receipt Triad placement + fingerprint coverage", () =
       listen: { transport: "stdio" },
       constitution: {
         path: constitutionPath,
+        public_key_path: authorPubPath,
         signing_key_path: privKeyPath,
       },
       enforcement: { mode: "enforced", default_policy: "allow" },
