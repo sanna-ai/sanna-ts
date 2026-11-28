@@ -156,9 +156,32 @@ export {
   verifyApproval,
   isApprovalExpired,
   ApprovalStore,
+  APPROVAL_ENVELOPE_FORMAT,
+  APPROVAL_ENVELOPE_VERSION,
+  ConstitutionApprovalError,
+  computeConstitutionRevision,
+  createConstitutionApproval,
+  addConstitutionApproval,
+  verifyConstitutionApproval,
+  isConstitutionApprovalEnvelope,
+  inspectApprovalSidecar,
 } from "./approval.js";
 
-export type { CreateApprovalOptions, ApprovalStoreFilters } from "./approval.js";
+export type {
+  CreateApprovalOptions,
+  ApprovalStoreFilters,
+  ConstitutionRevision,
+  ConstitutionApprovalTerms,
+  ConstitutionApprovalEntry,
+  ConstitutionApprovalState,
+  ConstitutionApprovalErrorCode,
+  ConstitutionApprovalEnvelope,
+  ConstitutionApprovalDetail,
+  ConstitutionApprovalVerification,
+  CreateConstitutionApprovalOptions,
+  ConstitutionApprovalTimeOptions,
+  ApprovalSidecarDiagnostics,
+} from "./approval.js";
 
 export {
   createIdentityClaim,

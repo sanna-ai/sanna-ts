@@ -5,11 +5,16 @@ import {
   loadPublicKey,
   loadConstitution,
   verifyConstitutionSignature,
-  verifyApproval,
-  getKeyId,
+  verifyConstitutionApproval,
+  isConstitutionApprovalEnvelope,
+  inspectApprovalSidecar,
 } from "@sanna-ai/core";
-import type { ApprovalRequest } from "@sanna-ai/core";
-import type { KeyObject } from "node:crypto";
+import type { Constitution } from "@sanna-ai/core";
+
+function toList(v: string | string[] | undefined): string[] {
+  if (v === undefined) return [];
+  return (Array.isArray(v) ? v : [v]).filter((p) => p !== "");
+}
 
 interface VerifyResult {
   valid: boolean;
@@ -26,7 +31,10 @@ export async function runVerify(
     publicKey?: string;
     constitution?: string;
     constitutionPublicKey?: string;
-    approverPublicKey?: string;
+    /** Trusted, eligible approver public keys (repeatable). */
+    approverPublicKey?: string | string[];
+    /** Revision-bound approval sidecar to verify against --constitution. */
+    approvalFile?: string;
     strict?: boolean;
     format?: string;
   },
@@ -71,11 +79,13 @@ export async function runVerify(
   }
 
   // ── Stage 3: Constitution chain verification ───────────────────────
+  let loadedConstitution: Constitution | null = null;
   if (options.constitution) {
     result.checks_performed.push("constitution_chain");
 
     try {
       const constitution = loadConstitution(options.constitution);
+      loadedConstitution = constitution;
 
       // Verify constitution signature if key provided
       if (options.constitutionPublicKey) {
@@ -114,36 +124,10 @@ export async function runVerify(
   }
 
   // ── Stage 4: Approval chain verification ───────────────────────────
-  if (options.approverPublicKey) {
+  const approverKeyPaths = toList(options.approverPublicKey);
+  if (options.approvalFile || approverKeyPaths.length > 0) {
     result.checks_performed.push("approval_chain");
-
-    const constRef = receipt.constitution_ref as Record<string, unknown> | undefined;
-    const approvalBlock = constRef?.constitution_approval as Record<string, unknown> | undefined;
-
-    if (approvalBlock && approvalBlock.approvals) {
-      try {
-        const approverPubKey = loadPublicKey(options.approverPublicKey);
-        const approverKeyId = getKeyId(approverPubKey);
-        const keyMap = new Map<string, KeyObject>();
-        keyMap.set(approverKeyId, approverPubKey);
-
-        const approvalResult = verifyApproval(approvalBlock as ApprovalRequest, keyMap);
-        if (approvalResult.valid) {
-          result.approval_valid = true;
-        } else {
-          result.errors.push("Approval signature verification failed");
-          result.approval_valid = false;
-          result.valid = false;
-        }
-      } catch (e) {
-        result.errors.push(`Approval verification error: ${(e as Error).message}`);
-        result.approval_valid = false;
-        result.valid = false;
-      }
-    } else {
-      result.warnings.push("Receipt has no constitution_approval block to verify");
-      result.approval_valid = null;
-    }
+    verifyApprovalChain(receipt, options, approverKeyPaths, loadedConstitution, result);
   }
 
   // ── Output ─────────────────────────────────────────────────────────
@@ -155,6 +139,94 @@ export async function runVerify(
 
   if (!result.valid) {
     process.exitCode = 1;
+  }
+}
+
+/**
+ * Authoritative approval verification. Acceptance is only reported for a
+ * revision-bound v2 envelope verified against the current constitution,
+ * a trusted author key and trusted approver keys. Legacy records are
+ * diagnostics only and never accepted.
+ */
+function verifyApprovalChain(
+  receipt: Record<string, unknown>,
+  options: { approvalFile?: string; constitution?: string; constitutionPublicKey?: string },
+  approverKeyPaths: string[],
+  constitution: Constitution | null,
+  result: VerifyResult,
+): void {
+  const refuse = (msg: string) => {
+    result.errors.push(msg);
+    result.approval_valid = false;
+    result.valid = false;
+  };
+
+  let source: unknown;
+  if (options.approvalFile) {
+    try {
+      source = JSON.parse(readFileSync(options.approvalFile, "utf-8"));
+    } catch (e) {
+      refuse(`Failed to read approval file: ${(e as Error).message}`);
+      return;
+    }
+  } else {
+    const constRef = receipt.constitution_ref as Record<string, unknown> | undefined;
+    source = constRef?.constitution_approval;
+    if (source == null) {
+      result.warnings.push("Receipt has no constitution_approval block to verify");
+      result.approval_valid = null;
+      return;
+    }
+  }
+
+  if (!isConstitutionApprovalEnvelope(source)) {
+    const diag = inspectApprovalSidecar(source);
+    if (diag.format === "legacy") {
+      refuse(
+        "Legacy approval record is diagnostic only: it is not bound to an author-signed " +
+          "constitution revision and cannot establish acceptance",
+      );
+    } else if (options.approvalFile) {
+      refuse("Approval file is not a revision-bound approval envelope");
+    } else {
+      result.warnings.push(
+        "Receipt constitution_approval block is not a revision-bound approval envelope; " +
+          "it cannot establish acceptance",
+      );
+      result.approval_valid = null;
+    }
+    return;
+  }
+
+  if (!options.constitution) {
+    refuse("Approval verification requires --constitution (the current author-signed document)");
+    return;
+  }
+  if (!options.constitutionPublicKey) {
+    refuse("Approval verification requires --constitution-public-key (the trusted author key)");
+    return;
+  }
+  if (approverKeyPaths.length === 0) {
+    refuse("Approval verification requires at least one trusted --approver-public-key");
+    return;
+  }
+  if (!constitution) {
+    refuse("Approval verification failed: constitution could not be loaded");
+    return;
+  }
+
+  try {
+    const authorKey = loadPublicKey(options.constitutionPublicKey);
+    const approverKeys = approverKeyPaths.map((p) => loadPublicKey(p));
+    const v = verifyConstitutionApproval(source, constitution, authorKey, approverKeys);
+    result.warnings.push(...v.warnings);
+    if (v.accepted) {
+      result.approval_valid = true;
+    } else {
+      refuse(`Approval not accepted (${v.state}): ${v.errors.join("; ")}`);
+    }
+  } catch (e) {
+    refuse(`Approval verification error: ${(e as Error).message}`);
   }
 }
 
@@ -259,7 +331,16 @@ export const verifyCommand = new Command("verify")
   .option("--public-key <path>", "Ed25519 public key for receipt signature")
   .option("--constitution <path>", "Constitution YAML for chain verification")
   .option("--constitution-public-key <path>", "Ed25519 public key for constitution signature")
-  .option("--approver-public-key <path>", "Ed25519 public key for approval signature")
+  .option(
+    "--approver-public-key <path>",
+    "Trusted approver Ed25519 public key; repeat for each eligible approver",
+    (value: string, previous: string[]) => [...previous, value],
+    [] as string[],
+  )
+  .option(
+    "--approval-file <path>",
+    "Revision-bound approval sidecar to verify (requires --constitution and --constitution-public-key)",
+  )
   .option("--strict", "Require receipt signature (fail if unsigned or no key)")
   .option("--format <format>", "Output format: summary (default) or json", "summary")
   .action(async (file, opts) => {

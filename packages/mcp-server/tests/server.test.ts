@@ -19,6 +19,8 @@ import {
   ReceiptStore,
   createApprovalRequest,
   signApproval,
+  createConstitutionApproval,
+  addConstitutionApproval,
   createIdentityClaim,
   getKeyId,
   canonicalize,
@@ -1354,62 +1356,148 @@ describe("sanna_list_checks", () => {
 });
 
 describe("sanna_check_constitution_approval", () => {
-  it("should check a pending approval", async () => {
-    const request = createApprovalRequest("a".repeat(64), "test@sanna.dev", {
-      required_approvals: 2,
-      expires_in_hours: 72,
-    });
-    const approvalPath = join(tmpDir, "approval.json");
-    writeFileSync(approvalPath, JSON.stringify(request), "utf-8");
+  function approvalFixture() {
+    const author = generateKeypair();
+    const a = generateKeypair();
+    const b = generateKeypair();
+    const authorPub = join(tmpDir, "author.pub");
+    const aPub = join(tmpDir, "approver-a.pub");
+    const bPub = join(tmpDir, "approver-b.pub");
+    writeFileSync(authorPub, exportPublicKeyPem(author.publicKey), "utf-8");
+    writeFileSync(aPub, exportPublicKeyPem(a.publicKey), "utf-8");
+    writeFileSync(bPub, exportPublicKeyPem(b.publicKey), "utf-8");
+    const constitutionPath = writeConstitution("approval-constitution.yaml");
+    saveConstitution(
+      signConstitution(loadConstitution(constitutionPath), author.privateKey, "test@sanna.dev"),
+      constitutionPath,
+    );
+    const constitution = loadConstitution(constitutionPath);
+    return { author, a, b, authorPub, aPub, bPub, constitutionPath, constitution };
+  }
 
+  async function check(args: Record<string, unknown>): Promise<any> {
     const { client, cleanup } = await createTestClient();
     try {
       const result = await client.callTool({
         name: "sanna_check_constitution_approval",
-        arguments: { approval_path: approvalPath },
+        arguments: args,
       });
-      const data = JSON.parse((result.content as any)[0].text);
-      expect(data.status).toBe("pending");
-      expect(data.required_approvals).toBe(2);
-      expect(data.current_approvals).toBe(0);
-      expect(data.expired).toBe(false);
+      return { ...(JSON.parse((result.content as any)[0].text)), isError: (result as any).isError };
     } finally {
       await cleanup();
     }
+  }
+
+  it("never reports acceptance from an unverified sidecar's own status", async () => {
+    const f = approvalFixture();
+    const env = addConstitutionApproval(
+      createConstitutionApproval(f.constitution, f.author.publicKey, { requester: "test@sanna.dev" }),
+      f.constitution, f.author.publicKey, f.a.privateKey, [f.a.publicKey],
+    );
+    expect(env.status).toBe("approved");
+    const approvalPath = join(tmpDir, "approval.json");
+    writeFileSync(approvalPath, JSON.stringify(env), "utf-8");
+
+    const data = await check({ approval_path: approvalPath });
+    expect(data.accepted).toBe(false);
+    expect(data.status).toBe("unverified");
+    expect(data.diagnostics.claimed_status).toBe("approved");
+    expect(data.diagnostics.authenticated).toBe(false);
   });
 
-  it("should check an approved approval with signature verification", async () => {
-    const kp = generateKeypair();
-    const keyPath = join(tmpDir, "approver.key");
-    const pubPath = join(tmpDir, "approver.pub");
-    writeFileSync(keyPath, exportPrivateKeyPem(kp.privateKey), "utf-8");
-    writeFileSync(pubPath, exportPublicKeyPem(kp.publicKey), "utf-8");
+  it("honest sequential quorum=2: pending then accepted", async () => {
+    const f = approvalFixture();
+    const trusted = [f.a.publicKey, f.b.publicKey];
+    const approvalPath = join(tmpDir, "quorum.json");
+    const args = {
+      approval_path: approvalPath,
+      constitution_path: f.constitutionPath,
+      author_public_key_path: f.authorPub,
+      approver_public_key_paths: [f.aPub, f.bPub],
+    };
 
-    const request = createApprovalRequest("b".repeat(64), "test@sanna.dev", {
-      required_approvals: 1,
-      expires_in_hours: 72,
+    const env1 = addConstitutionApproval(
+      createConstitutionApproval(f.constitution, f.author.publicKey, {
+        requester: "test@sanna.dev", required_approvals: 2,
+      }),
+      f.constitution, f.author.publicKey, f.a.privateKey, trusted,
+    );
+    writeFileSync(approvalPath, JSON.stringify(env1), "utf-8");
+    let data = await check(args);
+    expect(data.accepted).toBe(false);
+    expect(data.status).toBe("pending");
+    expect(data.verification.verified_count).toBe(1);
+    expect(data.verification.required_count).toBe(2);
+
+    const env2 = addConstitutionApproval(env1, f.constitution, f.author.publicKey, f.b.privateKey, trusted);
+    writeFileSync(approvalPath, JSON.stringify(env2), "utf-8");
+    data = await check(args);
+    expect(data.accepted).toBe(true);
+    expect(data.status).toBe("approved");
+    expect(data.verification.verified_count).toBe(2);
+  });
+
+  it("refuses a stale sidecar after an ordinary policy update", async () => {
+    const f = approvalFixture();
+    const env = addConstitutionApproval(
+      createConstitutionApproval(f.constitution, f.author.publicKey, { requester: "test@sanna.dev" }),
+      f.constitution, f.author.publicKey, f.a.privateKey, [f.a.publicKey],
+    );
+    const approvalPath = join(tmpDir, "stale.json");
+    writeFileSync(approvalPath, JSON.stringify(env), "utf-8");
+
+    const updated = loadConstitution(f.constitutionPath);
+    updated.boundaries.push({ id: "B003", description: "New", category: "scope", severity: "low" });
+    saveConstitution(signConstitution(updated, f.author.privateKey, "test@sanna.dev"), f.constitutionPath);
+
+    const data = await check({
+      approval_path: approvalPath,
+      constitution_path: f.constitutionPath,
+      author_public_key_path: f.authorPub,
+      approver_public_key_paths: [f.aPub],
     });
-    signApproval(request, kp.privateKey);
-    const approvalPath = join(tmpDir, "approved.json");
-    writeFileSync(approvalPath, JSON.stringify(request), "utf-8");
+    expect(data.accepted).toBe(false);
+    expect(data.status).toBe("stale");
+  });
 
-    const { client, cleanup } = await createTestClient();
-    try {
-      const result = await client.callTool({
-        name: "sanna_check_constitution_approval",
-        arguments: {
-          approval_path: approvalPath,
-          public_key_path: pubPath,
-        },
-      });
-      const data = JSON.parse((result.content as any)[0].text);
-      expect(data.status).toBe("approved");
-      expect(data.current_approvals).toBe(1);
-      expect(data.signature_verification).toBeDefined();
-      expect(data.signature_verification.valid).toBe(true);
-    } finally {
-      await cleanup();
-    }
+  it("refuses when the trusted author key does not match", async () => {
+    const f = approvalFixture();
+    const env = addConstitutionApproval(
+      createConstitutionApproval(f.constitution, f.author.publicKey, { requester: "test@sanna.dev" }),
+      f.constitution, f.author.publicKey, f.a.privateKey, [f.a.publicKey],
+    );
+    const approvalPath = join(tmpDir, "author.json");
+    writeFileSync(approvalPath, JSON.stringify(env), "utf-8");
+    const data = await check({
+      approval_path: approvalPath,
+      constitution_path: f.constitutionPath,
+      author_public_key_path: f.aPub,
+      approver_public_key_paths: [f.aPub],
+    });
+    expect(data.accepted).toBe(false);
+    expect(data.status).toBe("author_unverified");
+  });
+
+  it("treats a legacy sidecar as diagnostics only, even with a valid legacy signature", async () => {
+    const f = approvalFixture();
+    const legacy = createApprovalRequest(f.constitution.policy_hash!, "test@sanna.dev", {
+      required_approvals: 1,
+    });
+    signApproval(legacy, f.a.privateKey);
+    const approvalPath = join(tmpDir, "legacy.json");
+    writeFileSync(approvalPath, JSON.stringify(legacy), "utf-8");
+
+    const data = await check({
+      approval_path: approvalPath,
+      public_key_path: f.aPub,
+      constitution_path: f.constitutionPath,
+      author_public_key_path: f.authorPub,
+      approver_public_key_paths: [f.aPub],
+    });
+    expect(data.accepted).toBe(false);
+    expect(data.status).toBe("legacy");
+    expect(data.diagnostics.format).toBe("legacy");
+    expect(data.diagnostics.claimed_status).toBe("approved");
   });
 
   it("should return error for missing approval path", async () => {

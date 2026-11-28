@@ -2,14 +2,33 @@
  * Sanna Protocol — Constitution Approval Workflow
  *
  * Multi-party approval for constitutions with Ed25519 signatures.
- * Approval requests track required signatures and expiration.
+ *
+ * Two formats exist:
+ *
+ *  - v2 revision-bound envelopes (createConstitutionApproval /
+ *    addConstitutionApproval / verifyConstitutionApproval). These are the
+ *    only approvals that can establish acceptance. Each approval signature
+ *    covers a domain-separated, versioned message over the full terms
+ *    (exact author-signed revision, requester, quorum, request window) plus
+ *    the approver key id and approval time. The constitution author is
+ *    verified against a trusted key supplied by the caller, never against a
+ *    key the document declares about itself.
+ *
+ *  - Legacy ApprovalRequest records (createApprovalRequest / signApproval /
+ *    verifyApproval). These bind only the narrow policy_hash and do not
+ *    authenticate quorum, expiry or requester. They are retained for
+ *    diagnostics only and are never accepted by the CLI or MCP readers.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 
-import { canonicalize } from "./hashing.js";
+import { canonicalize, hashObj } from "./hashing.js";
 import { sign, verify, getKeyId } from "./crypto.js";
+import {
+  computeCanonicalSignableJson,
+  verifyConstitutionSignature,
+} from "./constitution.js";
 import { readFileSync } from "node:fs";
 import { safeWriteJson } from "./safe-io.js";
 import type {
@@ -17,9 +36,664 @@ import type {
   ApprovalSignature,
   ApprovalStatus,
   ApprovalVerificationResult,
+  Constitution,
 } from "./types.js";
 
-// ── Approval request creation ───────────────────────────────────────
+// ── v2 revision-bound approval envelope ─────────────────────────────
+
+/** Envelope format identifier for revision-bound approval sidecars. */
+export const APPROVAL_ENVELOPE_FORMAT = "sanna.constitution_approval";
+/** Envelope version. Readers reject any other version. */
+export const APPROVAL_ENVELOPE_VERSION = 2;
+
+/** Domain tag mixed into every v2 approval signature (domain separation). */
+const APPROVAL_SIGNATURE_DOMAIN = "sanna.constitution_approval.signature.v2";
+/** Domain tag for the constitution revision digest. */
+const REVISION_DIGEST_DOMAIN = "sanna.constitution_revision.v1";
+
+/** Tolerated clock skew for "not in the future" checks. */
+const CLOCK_SKEW_MS = 5 * 60_000;
+
+const KEY_ID_RE = /^[0-9a-f]{64}$/;
+const ISO_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+/** Only v2 author signatures cover the full authored policy form. */
+const REQUIRED_AUTHOR_SCHEME = "constitution_sig_v2";
+
+/**
+ * Identifies the exact author-signed revision of a constitution.
+ *
+ * policy_hash is the protocol's (intentionally narrow) hash and is carried
+ * unchanged for cross-reference with receipts. revision_digest is the
+ * binding value: it covers the bytes the author signed (v2 canonical form;
+ * v1-signed constitutions are refused), the author key id, the scheme, and
+ * the signature value itself.
+ */
+export interface ConstitutionRevision {
+  policy_hash: string;
+  author_key_id: string;
+  signature_scheme: string;
+  revision_digest: string;
+}
+
+/** Terms authenticated by every approval signature. */
+export interface ConstitutionApprovalTerms {
+  request_id: string;
+  revision: ConstitutionRevision;
+  requester: string;
+  requested_at: string;
+  expires_at: string;
+  required_approvals: number;
+}
+
+export interface ConstitutionApprovalEntry {
+  approver_key_id: string;
+  approved_at: string;
+  signature: string;
+}
+
+export type ConstitutionApprovalState =
+  | "approved"
+  | "pending"
+  | "stale"
+  | "expired"
+  | "invalid"
+  | "legacy"
+  | "author_unverified";
+
+export interface ConstitutionApprovalEnvelope {
+  format: typeof APPROVAL_ENVELOPE_FORMAT;
+  version: typeof APPROVAL_ENVELOPE_VERSION;
+  terms: ConstitutionApprovalTerms;
+  approvals: ConstitutionApprovalEntry[];
+  /**
+   * Advisory only, written for human readers. Never trusted by verifiers;
+   * acceptance is always recomputed by verifyConstitutionApproval.
+   */
+  status?: "pending" | "approved";
+}
+
+export interface ConstitutionApprovalDetail {
+  approver_key_id: string;
+  trusted: boolean;
+  signature_valid: boolean;
+  counted: boolean;
+  error?: string;
+}
+
+export interface ConstitutionApprovalVerification {
+  /** True only when every check passed and the quorum is met. */
+  accepted: boolean;
+  state: ConstitutionApprovalState;
+  errors: string[];
+  warnings: string[];
+  revision_matches: boolean;
+  expired: boolean;
+  required_count: number | null;
+  verified_count: number;
+  verified_key_ids: string[];
+  expires_at: string | null;
+  details: ConstitutionApprovalDetail[];
+}
+
+export interface CreateConstitutionApprovalOptions {
+  requester: string;
+  required_approvals?: number;
+  expires_in_hours?: number;
+  /** Override the current time (tests / deterministic tooling). */
+  now?: Date;
+}
+
+export interface ConstitutionApprovalTimeOptions {
+  /** Override the current time (tests / deterministic tooling). */
+  now?: Date;
+}
+
+export type ConstitutionApprovalErrorCode =
+  | ConstitutionApprovalState
+  | "not_eligible"
+  | "duplicate"
+  | "already_approved";
+
+/** Raised when an approval operation is refused. `code` mirrors the state. */
+export class ConstitutionApprovalError extends Error {
+  readonly code: ConstitutionApprovalErrorCode;
+  constructor(code: ConstitutionApprovalErrorCode, message: string) {
+    super(message);
+    this.name = "ConstitutionApprovalError";
+    this.code = code;
+  }
+}
+
+function sha256Hex(s: string): string {
+  return createHash("sha256").update(s, "utf-8").digest("hex");
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function parseTimestamp(value: unknown): number | null {
+  if (typeof value !== "string" || !ISO_TIMESTAMP_RE.test(value)) return null;
+  const t = Date.parse(value);
+  return Number.isFinite(t) ? t : null;
+}
+
+function isPositiveInteger(n: unknown): n is number {
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 1;
+}
+
+function nowMs(options?: ConstitutionApprovalTimeOptions): number {
+  const t = options?.now ? options.now.getTime() : Date.now();
+  if (!Number.isFinite(t)) throw new Error("Invalid 'now' override");
+  return t;
+}
+
+/**
+ * Compute the revision identifier for a constitution after verifying its
+ * author signature with a trusted key supplied by the caller.
+ *
+ * Throws if the constitution is unsigned or the signature does not verify
+ * under trustedAuthorKey. The key id the document declares is never used
+ * as a source of trust.
+ */
+export function computeConstitutionRevision(
+  constitution: Constitution,
+  trustedAuthorKey: KeyObject,
+): ConstitutionRevision {
+  const sig = constitution.provenance?.signature;
+  if (!sig || !sig.value) {
+    throw new ConstitutionApprovalError(
+      "author_unverified",
+      "Constitution is not Ed25519-signed; sign it before requesting approval",
+    );
+  }
+  if (!verifyConstitutionSignature(constitution, trustedAuthorKey)) {
+    throw new ConstitutionApprovalError(
+      "author_unverified",
+      "Constitution author signature does not verify under the trusted author key",
+    );
+  }
+  if (sig.scheme !== REQUIRED_AUTHOR_SCHEME || !constitution.policy_hash) {
+    // v1's signed form omits authored fields (e.g. reasoning, composition
+    // defaults, cli_permissions.inspect_scripts), so those fields are not
+    // author-authenticated and a v1 signature cannot anchor an exact revision.
+    throw new ConstitutionApprovalError(
+      "author_unverified",
+      `Constitution is signed with scheme '${sig.scheme}', but revision-bound approval requires ` +
+        `'${REQUIRED_AUTHOR_SCHEME}'. Have the author re-sign it with ` +
+        "`sanna sign <constitution> --private-key <author-key>` (which produces " +
+        `${REQUIRED_AUTHOR_SCHEME}), review the re-signed document, then request a fresh approval.`,
+    );
+  }
+  const authorKeyId = getKeyId(trustedAuthorKey);
+
+  // Under v2 the signed payload is the full canonical policy form, so the
+  // digest covers exactly what the author authenticated — nothing more.
+  const revisionDigest = hashObj({
+    domain: REVISION_DIGEST_DOMAIN,
+    policy_hash: constitution.policy_hash,
+    author_key_id: authorKeyId,
+    signature_scheme: sig.scheme,
+    signature_value: sig.value.replace(/[\t\n\r ]/g, ""),
+    signed_payload_sha256: sha256Hex(computeCanonicalSignableJson(constitution, 2)),
+  });
+
+  return {
+    policy_hash: constitution.policy_hash,
+    author_key_id: authorKeyId,
+    signature_scheme: sig.scheme,
+    revision_digest: revisionDigest,
+  };
+}
+
+function approvalSigningBytes(
+  terms: ConstitutionApprovalTerms,
+  approverKeyId: string,
+  approvedAt: string,
+): Buffer {
+  return Buffer.from(
+    canonicalize({
+      domain: APPROVAL_SIGNATURE_DOMAIN,
+      envelope_format: APPROVAL_ENVELOPE_FORMAT,
+      envelope_version: APPROVAL_ENVELOPE_VERSION,
+      terms,
+      approver_key_id: approverKeyId,
+      approved_at: approvedAt,
+    }),
+    "utf-8",
+  );
+}
+
+/**
+ * Create a new, empty v2 approval envelope for the current author-signed
+ * revision of a constitution.
+ */
+export function createConstitutionApproval(
+  constitution: Constitution,
+  trustedAuthorKey: KeyObject,
+  options: CreateConstitutionApprovalOptions,
+): ConstitutionApprovalEnvelope {
+  const requiredApprovals = options.required_approvals ?? 1;
+  const expiresInHours = options.expires_in_hours ?? 72;
+  if (!isPositiveInteger(requiredApprovals)) {
+    throw new ConstitutionApprovalError(
+      "invalid",
+      `required_approvals must be a positive integer, got ${String(requiredApprovals)}`,
+    );
+  }
+  if (typeof expiresInHours !== "number" || !Number.isFinite(expiresInHours) || expiresInHours <= 0) {
+    throw new ConstitutionApprovalError(
+      "invalid",
+      `expires_in_hours must be a positive finite number, got ${String(expiresInHours)}`,
+    );
+  }
+  if (typeof options.requester !== "string" || options.requester.trim() === "") {
+    throw new ConstitutionApprovalError("invalid", "requester must be a non-empty string");
+  }
+
+  const revision = computeConstitutionRevision(constitution, trustedAuthorKey);
+  const now = nowMs(options);
+  const expires = now + Math.round(expiresInHours * 3600_000);
+
+  return {
+    format: APPROVAL_ENVELOPE_FORMAT,
+    version: APPROVAL_ENVELOPE_VERSION,
+    terms: {
+      request_id: randomUUID(),
+      revision,
+      requester: options.requester,
+      requested_at: new Date(now).toISOString(),
+      expires_at: new Date(expires).toISOString(),
+      required_approvals: requiredApprovals,
+    },
+    approvals: [],
+    status: "pending",
+  };
+}
+
+function exactKeys(obj: Record<string, unknown>, allowed: string[], required: string[], where: string): string | null {
+  for (const k of Object.keys(obj)) {
+    if (!allowed.includes(k)) return `${where}: unexpected field '${k}'`;
+  }
+  for (const k of required) {
+    if (!(k in obj)) return `${where}: missing field '${k}'`;
+  }
+  return null;
+}
+
+/**
+ * Strictly parse a v2 envelope. Returns the typed envelope or an error.
+ * Unknown fields are rejected so that nothing unauthenticated can ride
+ * alongside the signed terms.
+ */
+function parseEnvelope(raw: unknown): { envelope?: ConstitutionApprovalEnvelope; error?: string } {
+  if (!isPlainObject(raw)) return { error: "Approval sidecar is not a JSON object" };
+  if (raw.format !== APPROVAL_ENVELOPE_FORMAT) return { error: "Unrecognized approval envelope format" };
+  if (raw.version !== APPROVAL_ENVELOPE_VERSION) {
+    return { error: `Unsupported approval envelope version: ${String(raw.version)}` };
+  }
+  let err = exactKeys(raw, ["format", "version", "terms", "approvals", "status"], ["format", "version", "terms", "approvals"], "envelope");
+  if (err) return { error: err };
+  if (raw.status !== undefined && raw.status !== "pending" && raw.status !== "approved") {
+    return { error: "envelope: status must be 'pending' or 'approved' when present" };
+  }
+
+  const terms = raw.terms;
+  if (!isPlainObject(terms)) return { error: "terms must be an object" };
+  const termKeys = ["request_id", "revision", "requester", "requested_at", "expires_at", "required_approvals"];
+  err = exactKeys(terms, termKeys, termKeys, "terms");
+  if (err) return { error: err };
+  if (typeof terms.request_id !== "string" || terms.request_id === "") return { error: "terms.request_id must be a non-empty string" };
+  if (typeof terms.requester !== "string" || terms.requester.trim() === "") return { error: "terms.requester must be a non-empty string" };
+  if (typeof terms.requested_at !== "string" || typeof terms.expires_at !== "string") {
+    return { error: "terms.requested_at and terms.expires_at must be strings" };
+  }
+  if (!isPositiveInteger(terms.required_approvals)) {
+    return { error: "terms.required_approvals must be a positive integer" };
+  }
+
+  const rev = terms.revision;
+  if (!isPlainObject(rev)) return { error: "terms.revision must be an object" };
+  const revKeys = ["policy_hash", "author_key_id", "signature_scheme", "revision_digest"];
+  err = exactKeys(rev, revKeys, revKeys, "terms.revision");
+  if (err) return { error: err };
+  for (const k of revKeys) {
+    if (typeof rev[k] !== "string" || rev[k] === "") return { error: `terms.revision.${k} must be a non-empty string` };
+  }
+
+  if (!Array.isArray(raw.approvals)) return { error: "approvals must be an array" };
+  const entryKeys = ["approver_key_id", "approved_at", "signature"];
+  for (const [i, entry] of raw.approvals.entries()) {
+    if (!isPlainObject(entry)) return { error: `approvals[${i}] must be an object` };
+    err = exactKeys(entry, entryKeys, entryKeys, `approvals[${i}]`);
+    if (err) return { error: err };
+    if (typeof entry.approver_key_id !== "string" || !KEY_ID_RE.test(entry.approver_key_id)) {
+      return { error: `approvals[${i}].approver_key_id must be a 64-char lowercase hex key id` };
+    }
+    if (typeof entry.approved_at !== "string" || typeof entry.signature !== "string" || entry.signature === "") {
+      return { error: `approvals[${i}] has malformed approved_at or signature` };
+    }
+  }
+
+  return { envelope: raw as unknown as ConstitutionApprovalEnvelope };
+}
+
+function isLegacyApprovalRecord(raw: unknown): boolean {
+  return isPlainObject(raw) && raw.format === undefined && "constitution_hash" in raw && "approvals" in raw;
+}
+
+/** True if the value claims to be a v2 approval envelope (not yet verified). */
+export function isConstitutionApprovalEnvelope(raw: unknown): boolean {
+  return isPlainObject(raw) && raw.format === APPROVAL_ENVELOPE_FORMAT;
+}
+
+function trustedKeyMap(keys: readonly KeyObject[]): Map<string, KeyObject> {
+  // Key ids are derived from the trusted key material itself, so a
+  // duplicated key collapses to one entry and labels cannot be spoofed.
+  const map = new Map<string, KeyObject>();
+  for (const k of keys) map.set(getKeyId(k), k);
+  return map;
+}
+
+function emptyResult(state: ConstitutionApprovalState, error: string): ConstitutionApprovalVerification {
+  return {
+    accepted: false,
+    state,
+    errors: [error],
+    warnings: [],
+    revision_matches: false,
+    expired: false,
+    required_count: null,
+    verified_count: 0,
+    verified_key_ids: [],
+    expires_at: null,
+    details: [],
+  };
+}
+
+/**
+ * Authoritatively verify an approval sidecar against the current
+ * constitution.
+ *
+ * Accepted only if: the sidecar is a well-formed v2 envelope; the
+ * constitution's author signature verifies under trustedAuthorKey; the
+ * sidecar is bound to that exact revision; the request window is valid and
+ * unexpired; no trusted approval signature is invalid; no approver key
+ * appears twice; and at least required_approvals distinct trusted keys
+ * produced valid signatures over the full terms.
+ *
+ * Any self-asserted `status` in the sidecar is ignored.
+ */
+export function verifyConstitutionApproval(
+  raw: unknown,
+  constitution: Constitution,
+  trustedAuthorKey: KeyObject,
+  trustedApproverKeys: readonly KeyObject[],
+  options: ConstitutionApprovalTimeOptions = {},
+): ConstitutionApprovalVerification {
+  if (isLegacyApprovalRecord(raw)) {
+    return emptyResult(
+      "legacy",
+      "Legacy approval record is diagnostic only: it is not bound to an author-signed " +
+        "revision and does not authenticate quorum, expiry or requester. Create a fresh approval request.",
+    );
+  }
+
+  const parsed = parseEnvelope(raw);
+  if (!parsed.envelope) return emptyResult("invalid", parsed.error ?? "Malformed approval envelope");
+  const env = parsed.envelope;
+  const terms = env.terms;
+
+  const result: ConstitutionApprovalVerification = {
+    accepted: false,
+    state: "invalid",
+    errors: [],
+    warnings: [],
+    revision_matches: false,
+    expired: false,
+    required_count: terms.required_approvals,
+    verified_count: 0,
+    verified_key_ids: [],
+    expires_at: terms.expires_at,
+    details: [],
+  };
+  const fail = (state: ConstitutionApprovalState, msg: string) => {
+    result.state = state;
+    result.errors.push(msg);
+    result.accepted = false;
+    return result;
+  };
+
+  // 1. Author, with a trusted key independent of the document.
+  let current: ConstitutionRevision;
+  try {
+    current = computeConstitutionRevision(constitution, trustedAuthorKey);
+  } catch (e) {
+    return fail("author_unverified", (e as Error).message);
+  }
+
+  // 2. Exact revision binding.
+  if (canonicalize(terms.revision) !== canonicalize(current)) {
+    return fail(
+      "stale",
+      "Approval is stale: it is bound to a different constitution revision than the current " +
+        "author-signed document. A fresh approval is required.",
+    );
+  }
+  result.revision_matches = true;
+
+  // 3. Request window.
+  const now = nowMs(options);
+  const requestedAt = parseTimestamp(terms.requested_at);
+  const expiresAt = parseTimestamp(terms.expires_at);
+  if (requestedAt === null || expiresAt === null) {
+    return fail("invalid", "terms.requested_at / terms.expires_at must be valid ISO 8601 timestamps");
+  }
+  if (expiresAt <= requestedAt) return fail("invalid", "terms.expires_at must be after terms.requested_at");
+  if (requestedAt > now + CLOCK_SKEW_MS) return fail("invalid", "terms.requested_at is in the future");
+  if (now >= expiresAt) {
+    result.expired = true;
+    return fail("expired", `Approval request expired at ${terms.expires_at}`);
+  }
+
+  // 4. Approvals: distinct, trusted, validly signed over the full terms.
+  const trusted = trustedKeyMap(trustedApproverKeys);
+  const seen = new Set<string>();
+  const counted = new Set<string>();
+  let fatal: string | null = null;
+
+  for (const entry of env.approvals) {
+    const detail: ConstitutionApprovalDetail = {
+      approver_key_id: entry.approver_key_id,
+      trusted: trusted.has(entry.approver_key_id),
+      signature_valid: false,
+      counted: false,
+    };
+    result.details.push(detail);
+
+    if (seen.has(entry.approver_key_id)) {
+      detail.error = "Duplicate approval from the same key";
+      fatal ??= `Duplicate approval from key ${entry.approver_key_id}`;
+      continue;
+    }
+    seen.add(entry.approver_key_id);
+
+    const approvedAt = parseTimestamp(entry.approved_at);
+    if (approvedAt === null || approvedAt < requestedAt || approvedAt >= expiresAt || approvedAt > now + CLOCK_SKEW_MS) {
+      detail.error = "approved_at is malformed or outside the request window";
+      if (detail.trusted) fatal ??= `Approval from ${entry.approver_key_id} has an invalid approved_at`;
+      continue;
+    }
+
+    const pub = trusted.get(entry.approver_key_id);
+    if (!pub) {
+      detail.error = "Approver key is not in the trusted approver set";
+      result.warnings.push(`Ignoring approval from untrusted key ${entry.approver_key_id}`);
+      continue;
+    }
+
+    let valid = false;
+    try {
+      valid = verify(approvalSigningBytes(terms, entry.approver_key_id, entry.approved_at), entry.signature, pub);
+    } catch (e) {
+      detail.error = (e as Error).message;
+    }
+    detail.signature_valid = valid;
+    if (!valid) {
+      detail.error ??= "Signature does not verify over the approval terms";
+      fatal ??= `Approval signature from trusted key ${entry.approver_key_id} does not verify`;
+      continue;
+    }
+    detail.counted = true;
+    counted.add(entry.approver_key_id);
+  }
+
+  result.verified_count = counted.size;
+  result.verified_key_ids = [...counted];
+
+  if (fatal) return fail("invalid", fatal);
+
+  if (counted.size >= terms.required_approvals) {
+    result.state = "approved";
+    result.accepted = true;
+  } else {
+    result.state = "pending";
+    result.errors.push(
+      `Quorum not met: ${counted.size}/${terms.required_approvals} distinct trusted approvals`,
+    );
+  }
+  return result;
+}
+
+/**
+ * Add an approval from approverPrivateKey to a v2 envelope.
+ *
+ * The existing envelope is fully verified first; stale, expired, invalid,
+ * legacy or already-approved sidecars are refused. The signer must be in
+ * the trusted approver set and must not already have approved. The input
+ * is not mutated; a new envelope is returned, so a failed or retried call
+ * never leaves partial state behind.
+ */
+export function addConstitutionApproval(
+  raw: unknown,
+  constitution: Constitution,
+  trustedAuthorKey: KeyObject,
+  approverPrivateKey: KeyObject,
+  trustedApproverKeys: readonly KeyObject[],
+  options: ConstitutionApprovalTimeOptions = {},
+): ConstitutionApprovalEnvelope {
+  const pre = verifyConstitutionApproval(raw, constitution, trustedAuthorKey, trustedApproverKeys, options);
+  if (pre.state === "approved") {
+    throw new ConstitutionApprovalError("already_approved", "Approval request has already reached its quorum");
+  }
+  if (pre.state !== "pending") {
+    throw new ConstitutionApprovalError(
+      pre.state,
+      `Refusing to add approval (${pre.state}): ${pre.errors.join("; ")}`,
+    );
+  }
+
+  const env = structuredClone(raw as ConstitutionApprovalEnvelope);
+  const signerKeyId = getKeyId(approverPrivateKey);
+  if (!trustedKeyMap(trustedApproverKeys).has(signerKeyId)) {
+    throw new ConstitutionApprovalError(
+      "not_eligible",
+      `Signer key ${signerKeyId} is not in the trusted approver set`,
+    );
+  }
+  if (env.approvals.some((a) => a.approver_key_id === signerKeyId)) {
+    throw new ConstitutionApprovalError(
+      "duplicate",
+      `Approver ${signerKeyId} has already approved this request; a distinct trusted key is required`,
+    );
+  }
+
+  const approvedAt = new Date(nowMs(options)).toISOString();
+  env.approvals.push({
+    approver_key_id: signerKeyId,
+    approved_at: approvedAt,
+    signature: sign(approvalSigningBytes(env.terms, signerKeyId, approvedAt), approverPrivateKey),
+  });
+
+  const post = verifyConstitutionApproval(env, constitution, trustedAuthorKey, trustedApproverKeys, options);
+  if (post.state !== "approved" && post.state !== "pending") {
+    throw new ConstitutionApprovalError(post.state, `Approval did not verify: ${post.errors.join("; ")}`);
+  }
+  env.status = post.accepted ? "approved" : "pending";
+  return env;
+}
+
+/** Unauthenticated, display-only view of an approval sidecar. */
+export interface ApprovalSidecarDiagnostics {
+  format: "v2" | "legacy" | "unknown";
+  authenticated: false;
+  claimed_status: unknown;
+  claimed_request_id: unknown;
+  claimed_requester: unknown;
+  claimed_requested_at: unknown;
+  claimed_expires_at: unknown;
+  claimed_required_approvals: unknown;
+  claimed_policy_hash: unknown;
+  approval_entries: number;
+  note: string;
+}
+
+/**
+ * Describe an approval sidecar for diagnostics. Nothing returned here is
+ * authenticated; use verifyConstitutionApproval for any decision.
+ */
+export function inspectApprovalSidecar(raw: unknown): ApprovalSidecarDiagnostics {
+  const base: ApprovalSidecarDiagnostics = {
+    format: "unknown",
+    authenticated: false,
+    claimed_status: null,
+    claimed_request_id: null,
+    claimed_requester: null,
+    claimed_requested_at: null,
+    claimed_expires_at: null,
+    claimed_required_approvals: null,
+    claimed_policy_hash: null,
+    approval_entries: 0,
+    note: "Unauthenticated diagnostics; do not use for acceptance decisions.",
+  };
+  if (!isPlainObject(raw)) return base;
+  const entries = Array.isArray(raw.approvals) ? raw.approvals.length : 0;
+  if (isConstitutionApprovalEnvelope(raw)) {
+    const terms = isPlainObject(raw.terms) ? raw.terms : {};
+    const rev = isPlainObject(terms.revision) ? terms.revision : {};
+    return {
+      ...base,
+      format: "v2",
+      claimed_status: raw.status ?? null,
+      claimed_request_id: terms.request_id ?? null,
+      claimed_requester: terms.requester ?? null,
+      claimed_requested_at: terms.requested_at ?? null,
+      claimed_expires_at: terms.expires_at ?? null,
+      claimed_required_approvals: terms.required_approvals ?? null,
+      claimed_policy_hash: rev.policy_hash ?? null,
+      approval_entries: entries,
+    };
+  }
+  if (isLegacyApprovalRecord(raw)) {
+    return {
+      ...base,
+      format: "legacy",
+      claimed_status: raw.status ?? null,
+      claimed_request_id: raw.id ?? null,
+      claimed_requester: raw.requester ?? null,
+      claimed_requested_at: raw.requested_at ?? null,
+      claimed_expires_at: raw.expires_at ?? null,
+      claimed_required_approvals: raw.required_approvals ?? null,
+      claimed_policy_hash: raw.constitution_hash ?? null,
+      approval_entries: entries,
+      note: "Legacy approval record: diagnostics only, never accepted.",
+    };
+  }
+  return base;
+}
+
+// ── Legacy approval request creation (diagnostics only) ─────────────
 
 export interface CreateApprovalOptions {
   required_approvals?: number;
@@ -28,6 +702,10 @@ export interface CreateApprovalOptions {
 
 /**
  * Create a new approval request for a constitution.
+ *
+ * @deprecated Legacy format, diagnostics only. It binds only the narrow
+ * policy_hash and does not authenticate quorum, expiry or requester. Use
+ * createConstitutionApproval for approvals that can establish acceptance.
  *
  * @param constitutionHash SHA-256 hash of the constitution content
  * @param requester Identifier of the person requesting approval
@@ -81,6 +759,8 @@ function buildApprovalSignableData(
  * Signs constitution_hash + request_id + approver_key_id with the
  * approver's Ed25519 private key. If the required number of approvals
  * is reached, the request status changes to "approved".
+ *
+ * @deprecated Legacy format, diagnostics only. Use addConstitutionApproval.
  *
  * @param request The approval request to sign
  * @param privateKey Ed25519 private key of the approver
@@ -138,6 +818,10 @@ export function signApproval(
 /**
  * Verify all approval signatures on an approval request.
  *
+ * @deprecated Legacy format, diagnostics only: a valid result here does NOT
+ * mean the current constitution revision is approved. Use
+ * verifyConstitutionApproval for acceptance decisions.
+ *
  * @param request The approval request to verify
  * @param publicKeys Map from key_id to public KeyObject
  */
@@ -146,9 +830,18 @@ export function verifyApproval(
   publicKeys: Map<string, KeyObject>,
 ): ApprovalVerificationResult {
   const details: ApprovalVerificationResult["details"] = [];
-  let verifiedCount = 0;
+  const verifiedKeys = new Set<string>();
+  const approvals = Array.isArray(request.approvals) ? request.approvals : [];
 
-  for (const approval of request.approvals) {
+  for (const approval of approvals) {
+    if (verifiedKeys.has(approval.approver_key_id)) {
+      details.push({
+        approver_key_id: approval.approver_key_id,
+        signature_valid: false,
+        error: "Duplicate approval from the same key",
+      });
+      continue;
+    }
     const pubKey = publicKeys.get(approval.approver_key_id);
     if (!pubKey) {
       details.push({
@@ -165,12 +858,14 @@ export function verifyApproval(
         request.constitution_hash,
         approval.approver_key_id,
       );
-      const valid = verify(data, approval.signature, pubKey);
+      const valid =
+        getKeyId(pubKey) === approval.approver_key_id &&
+        verify(data, approval.signature, pubKey);
       details.push({
         approver_key_id: approval.approver_key_id,
         signature_valid: valid,
       });
-      if (valid) verifiedCount++;
+      if (valid) verifiedKeys.add(approval.approver_key_id);
     } catch (err) {
       details.push({
         approver_key_id: approval.approver_key_id,
@@ -180,8 +875,11 @@ export function verifyApproval(
     }
   }
 
+  const verifiedCount = verifiedKeys.size;
   return {
-    valid: verifiedCount >= request.required_approvals,
+    valid:
+      isPositiveInteger(request.required_approvals) &&
+      verifiedCount >= request.required_approvals,
     verified_count: verifiedCount,
     required_count: request.required_approvals,
     details,

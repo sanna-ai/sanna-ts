@@ -39,11 +39,11 @@ import {
   exportDriftReport,
   loadPublicKey,
   loadPrivateKey,
-  getKeyId,
   runCoherenceChecks,
   runAllInvariantChecks,
-  verifyApproval,
-  isApprovalExpired,
+  verifyConstitutionApproval,
+  isConstitutionApprovalEnvelope,
+  inspectApprovalSidecar,
   verifyIdentityClaim,
   SPEC_VERSION,
   CHECKS_VERSION,
@@ -52,7 +52,6 @@ import {
 import type {
   Constitution,
   CheckResult,
-  ApprovalRequest,
   IdentityClaim,
 } from "@sanna-ai/core";
 
@@ -367,8 +366,11 @@ const TOOLS = [
   {
     name: "sanna_check_constitution_approval",
     description:
-      "Check the approval status of a constitution. Returns approval count, " +
-      "status, expiry, and individual approver details.",
+      "Check the approval status of a constitution. accepted=true only when a " +
+      "revision-bound approval sidecar verifies against the current author-signed " +
+      "constitution, a trusted author key, and a quorum of distinct trusted approver " +
+      "keys within an unexpired window. Legacy or unverified sidecars are returned " +
+      "as unauthenticated diagnostics only.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -376,9 +378,24 @@ const TOOLS = [
           type: "string",
           description: "Path to approval JSON file",
         },
+        constitution_path: {
+          type: "string",
+          description: "Path to the current author-signed constitution (required for acceptance)",
+        },
+        author_public_key_path: {
+          type: "string",
+          description:
+            "Trusted Ed25519 public key of the constitution author, obtained independently " +
+            "of the document (required for acceptance)",
+        },
+        approver_public_key_paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Trusted, eligible approver Ed25519 public keys (required for acceptance)",
+        },
         public_key_path: {
           type: "string",
-          description: "Ed25519 public key for verifying approval signatures (optional)",
+          description: "Additional trusted approver Ed25519 public key (optional, legacy argument)",
         },
       },
       required: ["approval_path"],
@@ -954,48 +971,71 @@ function handleCheckConstitutionApproval(
   args: Record<string, unknown>,
 ): ToolResult {
   const approvalPath = String(args.approval_path ?? "");
-  const publicKeyPath = args.public_key_path ? String(args.public_key_path) : undefined;
-
   if (!approvalPath) return errorResult("approval_path is required");
 
-  let request: ApprovalRequest;
+  const constitutionPath = args.constitution_path ? String(args.constitution_path) : undefined;
+  const authorKeyPath = args.author_public_key_path ? String(args.author_public_key_path) : undefined;
+  const rawApproverPaths = args.approver_public_key_paths;
+  const approverKeyPaths: string[] = (
+    Array.isArray(rawApproverPaths)
+      ? rawApproverPaths.map(String)
+      : rawApproverPaths ? [String(rawApproverPaths)] : []
+  ).filter((p) => p !== "");
+  if (args.public_key_path) approverKeyPaths.push(String(args.public_key_path));
+
+  let raw: unknown;
   try {
-    request = JSON.parse(readFileSync(approvalPath, "utf-8")) as ApprovalRequest;
+    raw = JSON.parse(readFileSync(approvalPath, "utf-8"));
   } catch (e) {
     return errorResult(`Failed to read approval file: ${(e as Error).message}`);
   }
 
+  // Everything in diagnostics is read from the file and is unauthenticated.
+  const diagnostics = inspectApprovalSidecar(raw);
   const result: Record<string, unknown> = {
-    id: request.id,
-    status: request.status,
-    constitution_hash: request.constitution_hash,
-    requester: request.requester,
-    requested_at: request.requested_at,
-    expires_at: request.expires_at,
-    required_approvals: request.required_approvals,
-    current_approvals: request.approvals.length,
-    expired: isApprovalExpired(request),
+    accepted: false,
+    status: "unverified",
+    diagnostics,
+    errors: [] as string[],
+    warnings: [] as string[],
   };
+  const errors = result.errors as string[];
 
-  if (publicKeyPath && request.approvals.length > 0) {
-    try {
-      const pubKey = loadPublicKey(publicKeyPath);
-      const keyId = getKeyId(pubKey);
-      const keyMap = new Map<string, KeyObject>();
-      keyMap.set(keyId, pubKey);
-      const verification = verifyApproval(request, keyMap);
-      result.signature_verification = {
-        valid: verification.valid,
-        verified_count: verification.verified_count,
-        required_count: verification.required_count,
-        details: verification.details,
-      };
-    } catch (e) {
-      result.signature_verification = {
-        valid: false,
-        error: (e as Error).message,
-      };
-    }
+  if (diagnostics.format === "legacy") {
+    result.status = "legacy";
+    errors.push(
+      "Legacy approval record is diagnostic only: it is not bound to an author-signed " +
+        "revision and cannot establish acceptance",
+    );
+    return jsonResult(result);
+  }
+  if (!isConstitutionApprovalEnvelope(raw)) {
+    result.status = "invalid";
+    errors.push("Approval file is not a revision-bound approval envelope");
+    return jsonResult(result);
+  }
+  if (!constitutionPath || !authorKeyPath || approverKeyPaths.length === 0) {
+    errors.push(
+      "Acceptance requires constitution_path, author_public_key_path and at least one " +
+        "trusted approver key; the sidecar's own status is not trusted",
+    );
+    return jsonResult(result);
+  }
+
+  try {
+    const constitution = loadConstitution(constitutionPath);
+    const authorKey = loadPublicKey(authorKeyPath);
+    const approverKeys = approverKeyPaths.map((p) => loadPublicKey(p));
+    const verification = verifyConstitutionApproval(raw, constitution, authorKey, approverKeys);
+    result.accepted = verification.accepted;
+    result.status = verification.state;
+    result.verification = verification;
+    errors.push(...verification.errors);
+    (result.warnings as string[]).push(...verification.warnings);
+  } catch (e) {
+    result.accepted = false;
+    result.status = "invalid";
+    errors.push(`Approval verification error: ${(e as Error).message}`);
   }
 
   return jsonResult(result);
