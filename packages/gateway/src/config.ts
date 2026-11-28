@@ -94,6 +94,7 @@ export class GatewayConfigError extends Error {
 const VALID_ENFORCEMENT_MODES = new Set(["enforced", "advisory", "permissive"]);
 const VALID_DEFAULT_POLICIES = new Set(["allow", "deny", "escalate"]);
 const VALID_TOOL_POLICIES = new Set(["allow", "deny", "escalate"]);
+const VALID_CONTENT_MODES = new Set(["full", "redacted", "hashes_only"]);
 
 /**
  * Validate a parsed GatewayConfig, throwing on structural errors.
@@ -188,6 +189,21 @@ export function validateGatewayConfig(config: GatewayConfig): void {
     }
   }
 
+  // Receipts content_mode (spec 2.14). Fail closed on unknown values: a typo
+  // such as "redact" must not silently fall back to cleartext manifest names.
+  if (config.receipts && config.receipts.content_mode !== undefined) {
+    const cm: unknown = config.receipts.content_mode;
+    if (typeof cm !== "string" || !VALID_CONTENT_MODES.has(cm)) {
+      throw new GatewayConfigError(
+        `Invalid receipts.content_mode: ${JSON.stringify(cm)}. ` +
+        `Must be one of: full, redacted, hashes_only`,
+      );
+    }
+  }
+
+  // Call-receipt privacy precedence (throws on contradictory settings).
+  resolveCallReceiptPrivacy(config);
+
   // Circuit breaker
   if (config.circuit_breaker) {
     if (config.circuit_breaker.failure_threshold < 1) {
@@ -201,6 +217,63 @@ export function validateGatewayConfig(config: GatewayConfig): void {
       );
     }
   }
+}
+
+// ── Call-receipt privacy precedence ──────────────────────────────────
+
+export type RedactionField = "arguments" | "result_text";
+
+/**
+ * Effective treatment of tool-call receipt content (inputs.args /
+ * outputs.content), derived from receipts.content_mode and redaction.*.
+ */
+export type CallReceiptPrivacy =
+  | { kind: "raw"; contentMode: "full" | null }
+  | { kind: "markers"; fields: ReadonlyArray<RedactionField> }
+  | { kind: "hashes_only" };
+
+const ALL_REDACTION_FIELDS: ReadonlyArray<RedactionField> = ["arguments", "result_text"];
+
+/**
+ * Resolve call-receipt privacy. An operator-selected privacy mode is never
+ * weakened (spec 2.14):
+ *
+ *   receipts.content_mode   redaction                    call receipts
+ *   ---------------------   --------------------------   --------------------------
+ *   hashes_only             (any)                        inputs/outputs stripped,
+ *                                                        original digests retained
+ *   redacted                absent                       markers on BOTH fields
+ *   redacted                enabled: true, fields: [..]  markers on selected fields
+ *   redacted                enabled: false               GatewayConfigError
+ *   full / absent           enabled: true, fields: [..]  markers on selected fields
+ *   full / absent           absent / enabled: false      raw (unchanged)
+ *
+ * redacted + enabled:false is rejected rather than guessed: the operator has
+ * asked for redaction and simultaneously disabled it.
+ */
+export function resolveCallReceiptPrivacy(config: GatewayConfig): CallReceiptPrivacy {
+  const contentMode = config.receipts?.content_mode;
+  const redaction = config.redaction;
+  const selected: ReadonlyArray<RedactionField> =
+    redaction?.fields && redaction.fields.length > 0 ? redaction.fields : ALL_REDACTION_FIELDS;
+
+  if (contentMode === "hashes_only") {
+    return { kind: "hashes_only" };
+  }
+  if (contentMode === "redacted") {
+    if (redaction && !redaction.enabled) {
+      throw new GatewayConfigError(
+        "receipts.content_mode is 'redacted' but redaction.enabled is false. " +
+          "Remove the redaction block to protect both arguments and result_text, " +
+          "or set redaction.enabled: true with explicit redaction.fields.",
+      );
+    }
+    return { kind: "markers", fields: redaction?.enabled ? selected : ALL_REDACTION_FIELDS };
+  }
+  if (redaction?.enabled) {
+    return { kind: "markers", fields: selected };
+  }
+  return { kind: "raw", contentMode: contentMode === "full" ? "full" : null };
 }
 
 // ── Path resolution ──────────────────────────────────────────────────
@@ -419,6 +492,14 @@ export function loadGatewayConfig(configPath: string): GatewayConfig {
         ? resolvePath(String(rcpRaw.store_path), configDir)
         : undefined,
     };
+    // content_mode is carried verbatim (no String() coercion) so
+    // validateGatewayConfig rejects non-string / unknown values. YAML null is
+    // treated as omitted.
+    if (rcpRaw.content_mode !== undefined && rcpRaw.content_mode !== null) {
+      receipts.content_mode = rcpRaw.content_mode as NonNullable<
+        GatewayConfig["receipts"]
+      >["content_mode"];
+    }
   }
 
   // Redaction

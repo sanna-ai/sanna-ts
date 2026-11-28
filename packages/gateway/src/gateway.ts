@@ -26,7 +26,6 @@ import {
   LocalSQLiteSink,
   generateManifest,
   redactAttemptedField,
-  applyRedaction,
 } from "@sanna-ai/core";
 import type {
   Constitution,
@@ -35,11 +34,10 @@ import type {
   CheckResult,
   ReceiptSink,
   ContentMode,
-  RedactionConfig,
 } from "@sanna-ai/core";
 
-import type { GatewayConfig, DownstreamConfig } from "./config.js";
-import { resolveToolPolicy } from "./config.js";
+import type { GatewayConfig, DownstreamConfig, CallReceiptPrivacy } from "./config.js";
+import { resolveToolPolicy, resolveCallReceiptPrivacy } from "./config.js";
 import { DownstreamConnection } from "./downstream.js";
 import type { ToolInfo, ToolCallResult } from "./downstream.js";
 import { EscalationStore } from "./escalation.js";
@@ -61,6 +59,10 @@ import {
   buildReceiptTriad,
 } from "./receipt-v2.js";
 import type { ReceiptTriad } from "./receipt-v2.js";
+import {
+  buildGatewayReceiptContent,
+  hashesOnlyContentOmission,
+} from "./receipt-redaction.js";
 
 // ── Meta-tool names ──────────────────────────────────────────────────
 
@@ -114,8 +116,10 @@ export class SannaGateway {
   private _receiptStore: ReceiptStore | null = null;
   private _receiptSink: ReceiptSink | null = null;
   private _escalationStore: EscalationStore | null = null;
-  private _redactionConfig: RedactionConfig | undefined;
   private _contentMode: ContentMode = null;
+  // Effective call-receipt privacy (receipts.content_mode + redaction.*),
+  // resolved once at start(); see resolveCallReceiptPrivacy.
+  private _callPrivacy: CallReceiptPrivacy = { kind: "raw", contentMode: null };
   private _workflowId: string | null = null;
   private _agentSessionId: string = "";
   private _escalationReceiptFingerprints = new Map<string, string>();
@@ -215,10 +219,10 @@ export class SannaGateway {
       });
     }
 
-    // 5. Redaction config
-    if (this._config.redaction) {
-      this._redactionConfig = this._config.redaction;
-    }
+    // 5. Call-receipt privacy precedence (receipts.content_mode + redaction.*). Also enforced for programmatic
+    // configs that bypass loadGatewayConfig; throws GatewayConfigError on a
+    // contradictory content_mode / redaction combination.
+    this._callPrivacy = resolveCallReceiptPrivacy(this._config);
 
     // 6. Connect to downstreams
     for (const dsConfig of this._config.downstreams) {
@@ -560,7 +564,8 @@ export class SannaGateway {
     // b. Extract justification
     const { justification, cleanArgs } = extractJustification(rawArgs);
 
-    // c. (redaction is applied at the receipt level, not on raw args)
+    // c. (redaction is applied at the receipt level, not on raw args; see
+    //    buildGatewayReceiptContent in _buildReceipt)
     const processedArgs = cleanArgs;
 
     // d. Compute input hash for receipt triad
@@ -851,7 +856,8 @@ export class SannaGateway {
       };
     }
 
-    // h. Process result (redaction applied at receipt level after construction)
+    // h. Process result (redaction applied to a detached receipt copy in
+    //    _buildReceipt; the agent still receives the raw result)
     const processedResult = toolResult;
 
     // i. Generate receipt with triad
@@ -931,16 +937,34 @@ export class SannaGateway {
     // extensions, but this spreads {"com.sanna.gateway": {...}} rather than
     // assigning it outright so a future addition to that namespace merges
     // instead of clobbering.
+    // Call-receipt privacy (spec 2.11 / 2.14) on the fields the gateway
+    // actually emits (inputs.args / outputs.content), applied BEFORE
+    // generateReceipt so context_hash, output_hash and both fingerprints are
+    // computed over the treated content (markers), or over the original
+    // content for hashes_only, and before signing / persistence / export
+    // (SEC-1). The live args and result are not mutated (raw semantics for
+    // downstream, escalation and the agent-visible response).
+    const { inputs, outputs, redactedFields, stripAfterDigest, contentMode } =
+      buildGatewayReceiptContent(
+        toolName,
+        args,
+        result ? result.content : null,
+        this._callPrivacy,
+      );
+
     const extensions: Record<string, unknown> = {
       "com.sanna.gateway": {
         receipt_triad: triad,
+        // hashes_only: signed declaration that content was omitted and the
+        // retained digests cannot be independently recomputed.
+        ...(stripAfterDigest ? { content_omission: hashesOnlyContentOmission() } : {}),
       },
     };
 
     const receipt = generateReceipt({
       correlation_id: correlationId,
-      inputs: { tool: toolName, args },
-      outputs: result ? { content: result.content } : { content: null },
+      inputs,
+      outputs,
       checks,
       enforcement: wasAllowed
         ? undefined
@@ -955,22 +979,30 @@ export class SannaGateway {
           },
       parent_receipts: parentReceipts,
       workflow_id: this._workflowId,
-      content_mode: this._contentMode,
-      content_mode_source: this._contentMode ? "local_config" : null,
+      content_mode: contentMode,
+      content_mode_source: contentMode ? "local_config" : null,
       enforcementSurface: "gateway",
       invariantsScope: "full",
       agent_identity: { agent_session_id: this._agentSessionId },
       extensions,
     });
 
-    let mutableReceipt = receipt as Record<string, unknown>;
+    const mutableReceipt = receipt as Record<string, unknown>;
 
-    // Apply redaction markers BEFORE signing (SEC-1)
-    if (this._redactionConfig?.enabled) {
-      const [redactedReceipt] = applyRedaction(mutableReceipt, this._redactionConfig);
-      mutableReceipt = redactedReceipt;
-      mutableReceipt.content_mode = "redacted";
-      mutableReceipt.content_mode_source = "local_config";
+    // hashes_only (spec 2.14): strip content to the schema-required empty
+    // containers. context_hash / output_hash (fingerprint inputs) already hold
+    // the honest digests of the original content, so both fingerprints stay
+    // valid; the signature below covers the stripped receipt.
+    if (stripAfterDigest) {
+      mutableReceipt.inputs = {};
+      mutableReceipt.outputs = {};
+    }
+
+    // Spec 2.11.2: declare exactly the paths that hold markers; absent when
+    // nothing was redacted. Metadata (not a fingerprint field) but covered by
+    // the Ed25519 signature applied below.
+    if (redactedFields.length > 0) {
+      mutableReceipt.redacted_fields = redactedFields;
     }
 
     // Sign if configured
@@ -1069,9 +1101,14 @@ export class SannaGateway {
     const correlationId = `anomaly-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const timestamp = new Date().toISOString();
 
+    // Spec 2.22.5: the attempted name is protected under redacted /
+    // hashes_only. inputs.query must carry the same treated value as
+    // attempted_tool, not a cleartext duplicate.
+    const treatedAttemptedTool = redactAttemptedField(attemptedTool, this._contentMode);
+
     const receipt = generateReceipt({
       correlation_id: correlationId,
-      inputs: { query: `tools/call name=${attemptedTool}` },
+      inputs: { query: `tools/call name=${treatedAttemptedTool}` },
       outputs: { response: "" },
       checks: [],
       status: "FAIL",
@@ -1088,7 +1125,7 @@ export class SannaGateway {
       },
       extensions: {
         "com.sanna.anomaly": {
-          attempted_tool: redactAttemptedField(attemptedTool, this._contentMode),
+          attempted_tool: treatedAttemptedTool,
           suppression_basis: "session_manifest",
         },
       },

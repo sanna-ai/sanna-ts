@@ -365,9 +365,9 @@ describe("SAN-848: gateway Receipt Triad placement + fingerprint coverage", () =
 
     // Fingerprint self-consistency holds even with redaction enabled: the
     // triad lives in `extensions`, which SEC-1 redaction does not touch
-    // (it targets inputs.context / outputs.response only) -- whatever
-    // applyRedaction does or doesn't change, the receipt's stated
-    // fingerprint must still match a fresh recompute over its own content.
+    // (gateway redaction targets inputs.args / outputs.content; see
+    // receipt-privacy.test.ts) -- the receipt's stated fingerprint must
+    // still match a fresh recompute over its own content.
     const { receipt_fingerprint, full_fingerprint } = computeFingerprints(receipt);
     expect(full_fingerprint).toBe(receipt.full_fingerprint);
     expect(receipt_fingerprint).toBe(receipt.receipt_fingerprint);

@@ -219,7 +219,7 @@ export type { CloudHTTPSinkOptions } from "./sinks/index.js";
 
 export { redactAttemptedField } from "./anomaly.js";
 
-export { applyRedaction, makeRedactionMarker } from "./redaction.js";
+export { applyRedaction, makeRedactionMarker, stringifyPythonEquivalent } from "./redaction.js";
 export type { RedactionConfig, RedactionMarker } from "./redaction.js";
 
 export { patchChildProcess, unpatchChildProcess } from "./interceptors/index.js";

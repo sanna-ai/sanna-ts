@@ -301,6 +301,77 @@ function checkContentHashes(receipt: Record<string, unknown>): string[] {
   return errors;
 }
 
+/**
+ * Gateway hashes_only call receipts (spec 2.14: "hash-only content
+ * (inputs/outputs stripped, only content hashes retained)").
+ *
+ * Scope (deliberately narrow): content_mode='hashes_only' AND
+ * enforcement_surface='gateway' AND not a manifest-family event
+ * (session_manifest / *_invocation_anomaly keep their non-sensitive,
+ * name-treated inputs and the normal rehash check). Other surfaces are not
+ * evaluated here and keep their existing verdicts.
+ *
+ * Within scope:
+ * - Genuine stripped shape: `inputs` and `outputs` are both empty objects and
+ *   context_hash / output_hash are 64-hex. The emitter's digests of the
+ *   original content cannot be recomputed from the receipt, so the content
+ *   rehash is skipped and a HASHES_ONLY_CONTENT_OMITTED warning is surfaced.
+ *   Fingerprint and signature checks are unaffected (both cover the digests).
+ * - Malformed digest in the stripped shape: HASHES_ONLY_DIGEST_MALFORMED error.
+ * - Any retained payload: HASHES_ONLY_CLAIM_WITH_CONTENT error; no exemption
+ *   (the normal rehash check still runs).
+ */
+function classifyGatewayHashesOnly(receipt: Record<string, unknown>): {
+  inScope: boolean;
+  stripped: boolean;
+  errors: string[];
+  warnings: string[];
+} {
+  const out = { inScope: false, stripped: false, errors: [] as string[], warnings: [] as string[] };
+  if (receipt.content_mode !== "hashes_only") return out;
+  if (receipt.enforcement_surface !== "gateway") return out;
+  const eventType = receipt.event_type;
+  if (
+    eventType === "session_manifest" ||
+    (typeof eventType === "string" && VALID_ANOMALY_EVENT_TYPES.has(eventType))
+  ) {
+    return out;
+  }
+  out.inScope = true;
+
+  const isEmptyContainer = (v: unknown): boolean =>
+    typeof v === "object" && v !== null && !Array.isArray(v) && Object.keys(v).length === 0;
+
+  if (!(isEmptyContainer(receipt.inputs) && isEmptyContainer(receipt.outputs))) {
+    out.errors.push(
+      "HASHES_ONLY_CLAIM_WITH_CONTENT: content_mode='hashes_only' is claimed on a " +
+        "gateway call receipt but inputs/outputs retain content (expected empty " +
+        "containers with only context_hash/output_hash retained)",
+    );
+    return out;
+  }
+
+  for (const field of ["context_hash", "output_hash"] as const) {
+    const v = receipt[field];
+    if (typeof v !== "string" || !HEX64_RE.test(v)) {
+      out.errors.push(
+        `HASHES_ONLY_DIGEST_MALFORMED: content_mode='hashes_only' stripped receipt ` +
+          `has invalid ${field} (expected 64-char lowercase hex digest of the original content)`,
+      );
+    }
+  }
+  if (out.errors.length > 0) return out;
+
+  out.stripped = true;
+  out.warnings.push(
+    "HASHES_ONLY_CONTENT_OMITTED: content_mode='hashes_only' -- inputs/outputs were " +
+      "omitted at emission; context_hash and output_hash are the emitter's digests of " +
+      "the original content and cannot be independently recomputed from this receipt. " +
+      "Fingerprint and signature checks cover these digests.",
+  );
+  return out;
+}
+
 function checkStatusConsistency(receipt: Record<string, unknown>): string[] {
   const errors: string[] = [];
   const checks = (receipt.checks as Record<string, unknown>[]) ?? [];
@@ -434,6 +505,18 @@ function isRedactionMarker(value: unknown): boolean {
 }
 
 /**
+ * Known redactable call slots that `redacted_fields` may declare: the
+ * canonical library-mode fields and the gateway's actual call fields.
+ */
+const REDACTABLE_CALL_SLOTS: ReadonlyMap<string, { container: "inputs" | "outputs"; key: string }> =
+  new Map([
+    ["inputs.context", { container: "inputs", key: "context" }],
+    ["outputs.response", { container: "outputs", key: "response" }],
+    ["inputs.args", { container: "inputs", key: "args" }],
+    ["outputs.content", { container: "outputs", key: "content" }],
+  ]);
+
+/**
  * Verify content_mode declaration matches actual spec section 2.11.1 marker state.
  *
  * Stable umbrella error code: `REDACTION_CLAIM_WITHOUT_MARKER` (cross-SDK aligned
@@ -449,11 +532,26 @@ function isRedactionMarker(value: unknown): boolean {
  * 3. content_mode='full' is claimed but a field IS a valid spec section 2.11.1
  *    marker. Claim/state mismatch the other direction.
  *
- * Scope note: only inputs.context and outputs.response are checked. This matches
- * the emission-side scope of @sanna-ai/core's `applyRedactionMarkers` which only
- * writes markers to those two fields. If future spec changes extend the
- * redactable-field set, this function must be updated in lockstep with the
- * Python counterpart at sanna-repo's sanna/verify.py.
+ * Scope note: inputs.context and outputs.response are always checked (the
+ * emission-side scope of @sanna-ai/core's `applyRedactionMarkers`). In
+ * addition, paths explicitly declared in `redacted_fields` (spec section
+ * 2.11.2) are checked: the TypeScript gateway emits tool-call content at
+ * inputs.args / outputs.content and declares those paths when it redacts
+ * them. Declarations are restricted to those four known slots
+ * (REDACTABLE_CALL_SLOTS); any other declared path is rejected under
+ * content_mode='redacted'. Every declared path must hold a valid marker under
+ * content_mode='redacted', and must NOT hold one under content_mode='full'.
+ * Undeclared values at other paths are never reinterpreted as a redaction
+ * claim (raw tool arguments may legitimately be marker-shaped).
+ *
+ * Manifest-family receipts (event_type session_manifest / *_invocation_anomaly)
+ * use content_mode for spec section 2.14 / 2.22.5 NAME treatment, validated by
+ * verifier-manifest.ts, not for 2.11.1 call-content markers. They are therefore
+ * exempt from rule 1 unless they declare redacted_fields.
+ *
+ * If future spec changes extend the redactable-field set, this function must
+ * be updated in lockstep with the Python counterpart at sanna-repo's
+ * sanna/verify.py.
  *
  * @param receipt The receipt object to verify.
  * @returns An array of error strings, each prefixed with REDACTION_CLAIM_WITHOUT_MARKER:.
@@ -475,13 +573,56 @@ export function checkGatewayRedactionMarkersCorrect(receipt: Record<string, unkn
   const ctxIsValidMarker = ctxIsMarkerAttempt && isRedactionMarker(ctx);
   const respIsValidMarker = respIsMarkerAttempt && isRedactionMarker(resp);
 
+  // Declared redacted_fields (spec 2.11.2). Only the known redactable call
+  // slots may be declared (cross-SDK aligned with the Python verifier): the
+  // canonical inputs.context / outputs.response and the gateway's actual call
+  // fields inputs.args / outputs.content. Any other declared path is rejected
+  // under content_mode='redacted' and can never establish a redaction claim.
+  const declaredRaw = receipt.redacted_fields;
+  const declared: Array<{ path: string; supported: boolean; validMarker: boolean }> = [];
+  if (Array.isArray(declaredRaw)) {
+    for (const entry of declaredRaw) {
+      const path = typeof entry === "string" ? entry : JSON.stringify(entry);
+      const slot = typeof entry === "string" ? REDACTABLE_CALL_SLOTS.get(entry) : undefined;
+      if (!slot) {
+        declared.push({ path, supported: false, validMarker: false });
+        continue;
+      }
+      const container = slot.container === "inputs" ? inputs : outputs;
+      const value = Object.prototype.hasOwnProperty.call(container, slot.key)
+        ? container[slot.key]
+        : undefined;
+      declared.push({ path, supported: true, validMarker: isRedactionMarker(value) });
+    }
+  }
+  const anyDeclaredValid = declared.some((d) => d.validMarker);
+
+  const eventType = receipt.event_type as string | null | undefined;
+  const isNameTreatedEvent =
+    eventType === "session_manifest" ||
+    (typeof eventType === "string" && VALID_ANOMALY_EVENT_TYPES.has(eventType));
+
   if (contentMode === "redacted") {
-    if (!(ctxIsValidMarker || respIsValidMarker)) {
+    if (!(ctxIsValidMarker || respIsValidMarker || anyDeclaredValid) && !isNameTreatedEvent) {
       errors.push(
         "REDACTION_CLAIM_WITHOUT_MARKER: content_mode='redacted' is claimed " +
           "but neither inputs.context nor outputs.response contains a valid " +
           "spec section 2.11.1 marker",
       );
+    }
+    for (const d of declared) {
+      if (!d.supported) {
+        errors.push(
+          `REDACTION_CLAIM_WITHOUT_MARKER: redacted_fields entry '${d.path}' ` +
+            "is not a known redactable slot (inputs.context, outputs.response, " +
+            "inputs.args, outputs.content)",
+        );
+      } else if (!d.validMarker) {
+        errors.push(
+          `REDACTION_CLAIM_WITHOUT_MARKER: redacted_fields declares '${d.path}' ` +
+            "but it does not hold a valid spec section 2.11.1 marker",
+        );
+      }
     }
     if (ctxIsMarkerAttempt && !ctxIsValidMarker) {
       errors.push(
@@ -501,6 +642,15 @@ export function checkGatewayRedactionMarkersCorrect(receipt: Record<string, unkn
         "REDACTION_CLAIM_WITHOUT_MARKER: content_mode='full' is claimed but " +
           "inputs/outputs contain spec section 2.11.1 markers (claim/state mismatch)",
       );
+    }
+    for (const d of declared) {
+      if (d.validMarker) {
+        errors.push(
+          "REDACTION_CLAIM_WITHOUT_MARKER: content_mode='full' is claimed but " +
+            `redacted_fields path '${d.path}' holds a spec section 2.11.1 marker ` +
+            "(claim/state mismatch)",
+        );
+      }
     }
   }
 
@@ -584,8 +734,13 @@ export function verifyReceipt(
 
   // 4. Content hash verification
   checksPerformed.push("content_hashes");
-  const hashErrors = checkContentHashes(receipt);
-  allErrors.push(...hashErrors);
+  const hashesOnly = classifyGatewayHashesOnly(receipt);
+  allErrors.push(...hashesOnly.errors);
+  warnings.push(...hashesOnly.warnings);
+  if (!hashesOnly.stripped) {
+    const hashErrors = checkContentHashes(receipt);
+    allErrors.push(...hashErrors);
+  }
   allErrors.push(...checkGatewayRedactionMarkersCorrect(receipt)); // SAN-516 PR 3 of 3
 
   // 5. Status/count consistency
