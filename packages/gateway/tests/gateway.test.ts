@@ -470,7 +470,9 @@ describe("SannaGateway", () => {
     expect(meta._sanna_receipt.enforcement_surface).toBe("gateway");
   }, 30_000);
 
-  it("should emit receipt with invariants_scope = full [SAN-213]", async () => {
+  // No declared custom invariants, but C1/C3 skip (no observed context /
+  // instruction), so a checked call receipt never claims "full" (spec 2.16.2).
+  it("should emit receipt with invariants_scope = limited [SAN-213]", async () => {
     const { client } = await createTestClient(makeConfig());
     const result = await client.callTool({
       name: "echo_echo",
@@ -482,7 +484,7 @@ describe("SannaGateway", () => {
     const receiptText = texts.find((t: string) => t.includes("_sanna_receipt"));
     expect(receiptText).toBeDefined();
     const meta = JSON.parse(receiptText!);
-    expect(meta._sanna_receipt.invariants_scope).toBe("full");
+    expect(meta._sanna_receipt.invariants_scope).toBe("limited");
   }, 30_000);
 
   it("should emit past-participle enforcement.action when tool is denied [SAN-213]", async () => {

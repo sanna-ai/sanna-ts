@@ -112,6 +112,20 @@ function configModeToEnforcementLevel(
     return result;
 }
 
+/**
+ * The downstream output text suitable for C1-C5: a successful result made
+ * only of text blocks with non-blank text. Anything else (error results,
+ * non-text content, empty output) returns null and is not content-checked.
+ */
+function observedOutputText(result: ToolCallResult | null): string | null {
+  if (!result || result.isError || result.content.length === 0) return null;
+  if (!result.content.every((c) => c.type === "text" && typeof c.text === "string")) {
+    return null;
+  }
+  const text = result.content.map((c) => c.text as string).join("\n");
+  return text.trim() ? text : null;
+}
+
 // ── SannaGateway ─────────────────────────────────────────────────────
 
 export class SannaGateway {
@@ -691,19 +705,15 @@ export class SannaGateway {
       };
     }
 
-    // Run coherence checks
-    const checkResults = runCoherenceChecks(
-      processedArgs,
-      "pending",
-      this._constitution,
-    );
-
-    // Compute reasoning hash
-    const reasoningHash = computeReasoningHash(
-      effectiveDecision,
-      checkResults,
-      justification,
-    );
+    // Receipt Triad for a receipt carrying exactly `checks`, so the reasoning
+    // hash always covers the check results that receipt records. Receipts
+    // emitted before forwarding have no observed output: no C1-C5 run for
+    // them and they are authority-only (spec 2.16.2 / 2.16.3).
+    const triadFor = (checks: CheckResult[]): ReceiptTriad =>
+      buildReceiptTriad(
+        inputHash,
+        computeReasoningHash(effectiveDecision, checks, justification),
+      );
 
     // g. Execute based on decision
     let toolResult: ToolCallResult | null = null;
@@ -712,12 +722,12 @@ export class SannaGateway {
     switch (effectiveDecision.decision) {
       case "halt": {
         // DENY — do not forward
-        const triad = buildReceiptTriad(inputHash, reasoningHash);
+        const triad = triadFor([]);
         const receipt = this._buildReceipt(
           parsed.tool,
           processedArgs,
           effectiveDecision,
-          checkResults,
+          [],
           null,
           false,
           wasEscalated,
@@ -758,12 +768,12 @@ export class SannaGateway {
               this._constitution.identity?.agent_name ?? "unknown",
             );
 
-            const triad = buildReceiptTriad(inputHash, reasoningHash);
+            const triad = triadFor([]);
             const receipt = this._buildReceipt(
               parsed.tool,
               processedArgs,
               effectiveDecision,
-              checkResults,
+              [],
               null,
               false,
               false,
@@ -941,8 +951,20 @@ export class SannaGateway {
     //    _buildReceipt; the agent still receives the raw result)
     const processedResult = toolResult;
 
-    // i. Generate receipt with triad
-    const triad = buildReceiptTriad(inputHash, reasoningHash);
+    // i. C1-C5 over the observed downstream output only, against the loaded
+    //    policy. The gateway observes no reasoning context or instruction, so
+    //    none is supplied (C1/C3 record themselves as skipped). Without a
+    //    suitable text output nothing is checked: authority-only receipt.
+    const outputText = observedOutputText(processedResult);
+    const checkResults =
+      outputText === null
+        ? []
+        : this._privacySafeChecks(
+            runCoherenceChecks({ output: outputText, constitution: this._constitution }),
+          );
+
+    // j. Generate receipt with triad
+    const triad = triadFor(checkResults);
     const receipt = this._buildReceipt(
       parsed.tool,
       processedArgs,
@@ -1042,29 +1064,47 @@ export class SannaGateway {
       },
     };
 
+    // Spec 2.16.2: with no checks only the authority decision was evaluated,
+    // so the receipt's evidence is the enforcement record -- emitted even for
+    // an allowed call ("allowed" keeps status PASS, as before).
+    const authorityOnly = checks.length === 0;
+    const declaredInvariantIds = this._constitution.invariants.map((inv) => inv.id);
+
     const receipt = generateReceipt({
       correlation_id: correlationId,
       inputs,
       outputs,
       checks,
-      enforcement: wasAllowed
-        ? undefined
-        : {
-            action: normalizedAction,
-            reason: decision.reason,
-            failed_checks: checks
-              .filter((c) => !c.passed)
-              .map((c) => c.check_id),
-            enforcement_mode: configModeToEnforcementLevel(this._config.enforcement.mode),
-            timestamp: new Date().toISOString(),
-          },
+      enforcement:
+        wasAllowed && !authorityOnly
+          ? undefined
+          : {
+              action: wasAllowed ? "allowed" : normalizedAction,
+              reason: decision.reason,
+              failed_checks: checks
+                .filter((c) => !c.passed)
+                .map((c) => c.check_id),
+              enforcement_mode: configModeToEnforcementLevel(this._config.enforcement.mode),
+              timestamp: new Date().toISOString(),
+            },
       parent_receipts: parentReceipts,
       workflow_id: this._workflowId,
       constitution_ref: this._receiptConstitutionRef(),
       content_mode: contentMode,
       content_mode_source: contentMode ? "local_config" : null,
       enforcementSurface: "gateway",
-      invariantsScope: "full",
+      // Spec 2.16.2: with checks, the scope is never "full" -- the gateway
+      // observes no reasoning context or instruction, so C1/C3 always skip.
+      // With declared custom invariants generateReceipt derives "limited"
+      // plus com.sanna.coverage (C1-C5 carry no triggered_by, so each is
+      // reported not executed); with none there is nothing to enumerate, so
+      // "limited" is asserted directly (a caller floor, honored unchanged).
+      invariantsScope: authorityOnly
+        ? "authority_only"
+        : declaredInvariantIds.length === 0
+          ? "limited"
+          : "full",
+      declaredInvariantIds,
       agent_identity: { agent_session_id: this._agentSessionId },
       extensions,
     });
@@ -1115,6 +1155,19 @@ export class SannaGateway {
       ref.policy_hash = computeConstitutionHash(c);
     }
     return ref;
+  }
+
+  /**
+   * Check evidence can quote output content (C2 lists matched output words).
+   * When call-receipt privacy protects the output (hashes_only, or markers
+   * covering result_text), evidence is withheld; check_id / passed /
+   * severity (the reasoning-hash inputs) and the count-only details stay.
+   */
+  private _privacySafeChecks(checks: CheckResult[]): CheckResult[] {
+    const p = this._callPrivacy;
+    const outputProtected =
+      p.kind === "hashes_only" || (p.kind === "markers" && p.fields.includes("result_text"));
+    return outputProtected ? checks.map((c) => ({ ...c, evidence: null })) : checks;
   }
 
   /** Per-receipt copy of the startup constitution_ref (never shared/mutated). */
