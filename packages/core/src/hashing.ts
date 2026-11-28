@@ -200,6 +200,36 @@ export function canonicalizeReceipt(
   return result;
 }
 
+/**
+ * Reject numbers outside -(2^53 - 1)..2^53 - 1 in receipt content.
+ *
+ * Integers beyond that range are not exact in a JS Number (JSON.parse has
+ * already rounded them) and JSON.stringify writes |n| >= 1e21 as "1e+21",
+ * so the Python SDK would hash different bytes. Receipt writers
+ * (generateReceipt, signReceipt) call this before hashing, signing or
+ * returning; the verifier does not, so existing receipts verify as before.
+ * NaN, Infinity, in-range non-integers and BigInt keep their normalizeFloats
+ * errors.
+ */
+export function assertReceiptIntegersInteroperable(value: unknown, path = "$"): void {
+  if (typeof value === "number") {
+    if (Number.isFinite(value) && Math.abs(value) > Number.MAX_SAFE_INTEGER) {
+      throw new RangeError(
+        `Number ${value} at ${path} is outside the interoperable receipt integer ` +
+          "range -(2^53 - 1)..2^53 - 1. Store it as a string.",
+      );
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((v, i) => assertReceiptIntegersInteroperable(v, `${path}[${i}]`));
+  } else if (value !== null && typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) {
+      assertReceiptIntegersInteroperable(v, `${path}.${k}`);
+    }
+  }
+}
+
 /** SHA-256 hex of `canonicalizeReceipt(obj, profile)` -- receipt `hash_obj`. */
 export function hashReceiptObj(
   obj: unknown,

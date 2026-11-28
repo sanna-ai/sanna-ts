@@ -12,6 +12,7 @@ import {
   EMPTY_HASH,
   LEGACY_RECEIPT_CANONICAL_PROFILE,
   RECEIPT_CANONICAL_PROFILE,
+  assertReceiptIntegersInteroperable,
   canonicalizeReceipt,
   hashContent,
   hashReceiptObj,
@@ -407,6 +408,9 @@ function signingProfileFor(receipt: Record<string, unknown>): ReceiptCanonicalPr
  * whose hashes and fingerprints are in the legacy UTF-16 key order signs
  * that same order, so the receipt stays single-profile and verifiable (see
  * signingProfileFor).
+ *
+ * Throws RangeError (receipt left unchanged) when any number is outside
+ * -(2^53 - 1)..2^53 - 1; see assertReceiptIntegersInteroperable.
  */
 export function signReceipt(
   receipt: Record<string, unknown>,
@@ -430,6 +434,8 @@ export function signReceipt(
   const signable = structuredClone(receipt);
   signable.receipt_signature = sigBlock;
   const sanitized = sanitizeForSigning(signable) as Record<string, unknown>;
+  // No receipt signature over numbers another SDK cannot read exactly.
+  assertReceiptIntegersInteroperable(sanitized);
   const canonical = canonicalizeReceipt(sanitized, signingProfileFor(sanitized));
   const data = Buffer.from(canonical, "utf-8");
 
@@ -611,6 +617,8 @@ export function generateReceipt(params: ReceiptParams): Receipt {
       `correlation_id must not contain '|' character: ${params.correlation_id}`,
     );
   }
+  // Every receipt field comes from params; all SDKs must read its numbers exactly.
+  assertReceiptIntegersInteroperable(params);
 
   const contextHash = hashReceiptObj(params.inputs, RECEIPT_CANONICAL_PROFILE);
   const outputHash = hashReceiptObj(params.outputs, RECEIPT_CANONICAL_PROFILE);
