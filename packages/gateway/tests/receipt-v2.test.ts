@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { createHash } from "node:crypto";
-import { hashContent, hashObj } from "@sanna-ai/core";
+import { EMPTY_HASH, hashContent, hashObj } from "@sanna-ai/core";
 import {
   computeInputHash,
   computeJustificationHash,
