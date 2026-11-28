@@ -12,18 +12,24 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
+import type { KeyObject } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   loadConstitution,
   loadPrivateKey,
   loadPublicKey,
   getKeyId,
+  computeConstitutionRevision,
   createConstitutionApproval,
   addConstitutionApproval,
   isConstitutionApprovalEnvelope,
   safeWriteFile,
 } from "@sanna-ai/core";
-import type { ConstitutionApprovalEnvelope } from "@sanna-ai/core";
+import type {
+  Constitution,
+  ConstitutionApprovalEnvelope,
+  ConstitutionRevision,
+} from "@sanna-ai/core";
 
 export interface ApproveOptions {
   privateKey: string;
@@ -119,6 +125,41 @@ function readSidecarBytes(path: string): string | null {
 }
 
 /**
+ * Exact author-signed revision of a constitution under the trusted author
+ * key, or null if it cannot be established (unsigned, v1, or not signed by
+ * the trusted author). A null result is never written: the approval core
+ * refuses it with its own author_unverified error.
+ */
+function trustedRevisionOrNull(
+  constitution: Constitution,
+  trustedAuthorKey: KeyObject,
+): ConstitutionRevision | null {
+  try {
+    return computeConstitutionRevision(constitution, trustedAuthorKey);
+  } catch {
+    return null;
+  }
+}
+
+function sameRevision(a: ConstitutionRevision | null, b: ConstitutionRevision | null): boolean {
+  if (a === null || b === null) return a === b;
+  return (
+    a.policy_hash === b.policy_hash &&
+    a.author_key_id === b.author_key_id &&
+    a.signature_scheme === b.signature_scheme &&
+    a.revision_digest === b.revision_digest
+  );
+}
+
+function staleConstitutionRefusal(constitutionFile: string, when: string): ApproveRefusal {
+  return new ApproveRefusal(
+    `Approval is stale: ${constitutionFile} changed ${when}, so its current author-signed ` +
+      "revision is not the one this approval was started for. Nothing was written. Review the " +
+      "current constitution and re-run the command.",
+  );
+}
+
+/**
  * Acquire an exclusive lock for the sidecar via O_CREAT|O_EXCL on
  * `<sidecar>.lock`. Every approve run holds it for its whole
  * read → verify → sign → atomic-replace transaction, so concurrent signers
@@ -193,14 +234,37 @@ async function approve(constitutionFile: string, options: ApproveOptions): Promi
     throw new ApproveRefusal("--requester must be a non-empty string");
   }
 
-  const constitution = loadConstitution(constitutionFile);
-  if (!constitution.provenance.signature?.value) {
+  // The revision this approval was started for. A queued approver must not
+  // sign (or create a request for) any other revision that lands meanwhile.
+  const requestedConstitution = loadConstitution(constitutionFile);
+  if (!requestedConstitution.provenance.signature?.value) {
     throw new ApproveRefusal("Constitution is not Ed25519-signed. Sign it first with `sanna sign`.");
   }
 
   const authorKey = loadPublicKey(options.authorPublicKey);
   const approverKeys = approverKeyPaths.map((p) => loadPublicKey(p));
   const privateKey = loadPrivateKey(options.privateKey);
+  const pinnedRevision = trustedRevisionOrNull(requestedConstitution, authorKey);
+
+  /**
+   * Re-read the constitution from disk and require that its trusted-author
+   * revision is exactly the pinned one. Returns the freshly read document.
+   */
+  function rereadPinnedConstitution(when: string): Constitution {
+    let current: Constitution;
+    try {
+      current = loadConstitution(constitutionFile);
+    } catch (e) {
+      throw new ApproveRefusal(
+        `Could not re-read ${constitutionFile} ${when} (${(e as Error).message}); nothing was written. ` +
+          "Re-run the command once the constitution is in place.",
+      );
+    }
+    if (!sameRevision(pinnedRevision, trustedRevisionOrNull(current, authorKey))) {
+      throw staleConstitutionRefusal(constitutionFile, when);
+    }
+    return current;
+  }
 
   const approvalFile = canonicalSidecarPath(options.approvalFile ?? deriveApprovalPath(constitutionFile));
   assertNotAliasingConstitution(approvalFile, constitutionFile);
@@ -220,6 +284,9 @@ async function approve(constitutionFile: string, options: ApproveOptions): Promi
   function commitUnderLock(): ConstitutionApprovalEnvelope {
     // Read inside the lock: this run sees every previously committed approval.
     const originalBytes = readSidecarBytes(approvalFile);
+    // Also re-read the constitution inside the lock: an author edit that
+    // landed while this run was queued makes the pinned revision stale.
+    const constitution = rereadPinnedConstitution("while this approval was queued for the sidecar lock");
 
     let base: unknown;
     if (originalBytes !== null) {
@@ -261,6 +328,9 @@ async function approve(constitutionFile: string, options: ApproveOptions): Promi
     // approvals before anything is written. Throws (no write) on stale,
     // expired, invalid, legacy, duplicate or ineligible input.
     const next = addConstitutionApproval(base, constitution, authorKey, privateKey, approverKeys);
+    if (!sameRevision(next.terms.revision, pinnedRevision)) {
+      throw staleConstitutionRefusal(constitutionFile, "before the approval was signed");
+    }
 
     // Defence in depth against writers that bypass the lock.
     if (readSidecarBytes(approvalFile) !== originalBytes) {
@@ -269,6 +339,10 @@ async function approve(constitutionFile: string, options: ApproveOptions): Promi
       );
     }
     assertNotAliasingConstitution(approvalFile, constitutionFile);
+    // Authors do not take the sidecar lock, so recheck the exact revision as
+    // the last step before the write: an edit that landed while this run was
+    // signing aborts the write and leaves both files untouched.
+    rereadPinnedConstitution("while this approval was being signed");
     // Atomic temp-file + rename, still under the lock.
     safeWriteFile(approvalFile, JSON.stringify(next, null, 2) + "\n");
     return next;
