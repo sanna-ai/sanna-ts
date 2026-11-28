@@ -1,6 +1,5 @@
 import { describe, it, expect } from "vitest";
 import { createHash } from "node:crypto";
-import { hashObj } from "@sanna-ai/core";
 import {
   computeInputHash,
   computeReasoningHash,
@@ -31,12 +30,20 @@ describe("computeInputHash", () => {
     const S = String.fromCodePoint(0x10400); // supplementary plane
     const P = String.fromCodePoint(0xe123); // BMP private use: UTF-8 before S, UTF-16 after
     // json.dumps({...}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    const python = `{"arguments":{"${P}":{"${P}":2,"${S}":1},"${S}":"s"},"tool_name":"search"}`;
+    const python = `{"args":{"${P}":{"${P}":2,"${S}":1},"${S}":"s"},"tool":"search"}`;
     const expected = createHash("sha256").update(python, "utf-8").digest("hex");
     expect(computeInputHash("search", { [S]: "s", [P]: { [S]: 1, [P]: 2 } })).toBe(expected);
     expect(computeInputHash("search", { [P]: { [P]: 2, [S]: 1 }, [S]: "s" })).toBe(expected);
-    // Names without such a pair are unchanged from hashObj.
-    expect(computeInputHash("search", { query: "é" })).toBe(hashObj({ tool_name: "search", arguments: { query: "é" } }));
+  });
+
+  it("matches the spec §7.2 normative example (shared vector with the Python SDK)", () => {
+    // Same literal as sanna tests/test_verify_triad.py SPEC_CANONICAL.
+    const canonical = '{"args":{"query":"test"},"tool":"API-post-search"}';
+    const expected = createHash("sha256").update(canonical, "utf-8").digest("hex");
+    expect(
+      computeInputHash("API-post-search", { query: "test", _justification: "looking for data" }),
+    ).toBe(expected);
+    expect(computeInputHash("API-post-search", { query: "test" })).toBe(expected);
   });
 });
 

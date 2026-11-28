@@ -291,6 +291,12 @@ describe("SAN-848: gateway Receipt Triad placement + fingerprint coverage", () =
       const result = verifyReceipt(receipt, dispositions.publicKey);
       const sigErrors = result.errors.filter((e) => /signature/i.test(e));
       expect(sigErrors).toEqual([]);
+
+      // Spec §7.2: the triad is recomputed from inputs.tool / inputs.args
+      // in the protocol {tool, args} shape (not the historical one).
+      expect(result.checks_performed).toContain("gateway_triad");
+      expect(result.errors.filter((e) => /input_hash|action_hash|boundary/.test(e))).toEqual([]);
+      expect(result.warnings.filter((w) => w.startsWith("GATEWAY_TRIAD_"))).toEqual([]);
     }
   }, 30_000);
 

@@ -3,7 +3,7 @@
  *
  * Enhanced receipt generation with three deterministic hashes, embedded at
  * extensions["com.sanna.gateway"].receipt_triad (SAN-848):
- * - input_hash:     hash of the incoming request (tool + args)
+ * - input_hash:     hash of the incoming request {tool, args} (spec §7.2)
  * - reasoning_hash: hash of governance reasoning (decision + checks)
  * - action_hash:    at the gateway boundary this equals input_hash — the
  *                    gateway can only observe the tool call it proxied, not
@@ -28,7 +28,12 @@ export interface ReceiptTriad {
 // ── Hash computation ─────────────────────────────────────────────────
 
 /**
- * Hash of the incoming request: tool name + arguments.
+ * Hash of the incoming request (spec §7.2):
+ * SHA-256 of canonical `{"tool": toolName, "args": args}` with the
+ * `_justification` argument removed -- the same object the gateway records
+ * at `inputs.tool` / `inputs.args`, so verifiers can recompute it. Mirrors
+ * Python's compute_receipt_triad. (Earlier releases hashed
+ * `{tool_name, arguments}`; verifiers still recognise that historical shape.)
  *
  * Receipt evidence over caller-supplied argument names, so it uses the
  * receipt canonical encoding (spec §3.1 UTF-8 key order, Python
@@ -38,7 +43,10 @@ export function computeInputHash(
   toolName: string,
   args: Record<string, unknown>,
 ): string {
-  return hashReceiptObj({ tool_name: toolName, arguments: args });
+  const argsClean = Object.fromEntries(
+    Object.entries(args).filter(([k]) => k !== "_justification"),
+  );
+  return hashReceiptObj({ tool: toolName, args: argsClean });
 }
 
 /**

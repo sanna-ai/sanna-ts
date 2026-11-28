@@ -16,6 +16,7 @@ import {
   LEGACY_RECEIPT_CANONICAL_PROFILE,
   RECEIPT_CANONICAL_PROFILE,
   canonicalizeReceipt,
+  hashReceiptObj,
   receiptKeyOrderDiverges,
 } from "./hashing.js";
 import type { ReceiptCanonicalProfile } from "./hashing.js";
@@ -869,6 +870,147 @@ export function checkGatewayRedactionMarkersCorrect(receipt: Record<string, unkn
   return errors;
 }
 
+// ── Gateway Receipt Triad (spec §7.2) ────────────────────────────────
+
+type TriadToolCall =
+  | { tool: string; args: Record<string, unknown>; tsInputs: boolean }
+  | { skip: string };
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** True when `v` holds a number Python's gateway hashes differently (float / beyond 2^53). */
+function hasNonSafeIntegerNumber(v: unknown): boolean {
+  if (typeof v === "number") return !Number.isSafeInteger(v);
+  if (Array.isArray(v)) return v.some(hasNonSafeIntegerNumber);
+  if (isPlainObject(v)) return Object.values(v).some(hasNonSafeIntegerNumber);
+  return false;
+}
+
+/**
+ * Tool name and arguments recorded in a gateway receipt. TypeScript layout:
+ * `inputs.tool` / `inputs.args`. Python layout: `action.tool` in the gateway
+ * extension plus JSON arguments in `inputs.context`. `skip` is a fixed
+ * description (never receipt content). Mirrors Python verify._gateway_tool_call.
+ */
+function gatewayToolCall(
+  receipt: Record<string, unknown>,
+  gw: Record<string, unknown>,
+): TriadToolCall {
+  const inputs: Record<string, unknown> = isPlainObject(receipt.inputs) ? receipt.inputs : {};
+  const has =(k: string) => Object.prototype.hasOwnProperty.call(inputs, k);
+
+  if (has("tool") || has("args")) {
+    const { tool, args } = inputs;
+    if (isPlainObject(args) && args.__redacted__ === true) return { skip: "inputs.args is redacted" };
+    if (typeof tool !== "string" || !isPlainObject(args)) {
+      return { skip: "inputs.tool / inputs.args are not a tool name and argument object" };
+    }
+    return { tool, args, tsInputs: true };
+  }
+
+  const tool = isPlainObject(gw.action) ? gw.action.tool : undefined;
+  if (typeof tool !== "string" || !tool || !has("context")) {
+    return { skip: "the tool call is not recorded in the receipt (e.g. hashes_only)" };
+  }
+  const context = inputs.context;
+  if (typeof context !== "string") return { skip: "inputs.context is redacted" };
+  if (context.includes("[TRUNCATED") || context.includes("[REDACTED")) {
+    return { skip: "stored arguments are truncated or redacted" };
+  }
+  if (context === "") return { tool, args: {}, tsInputs: false }; // Python stores "" for no arguments
+  let args: unknown;
+  try {
+    args = JSON.parse(context);
+  } catch {
+    return { skip: "inputs.context is not valid JSON" };
+  }
+  if (!isPlainObject(args)) return { skip: "inputs.context is not a JSON object" };
+  if (hasNonSafeIntegerNumber(args)) return { skip: "arguments cannot be canonicalized" };
+  return { tool, args, tsInputs: false };
+}
+
+/**
+ * Verify extensions["com.sanna.gateway"].receipt_triad input_hash /
+ * action_hash. Mirrors Python verify.verify_receipt_triad (same messages).
+ *
+ * - action_hash must equal input_hash at the gateway boundary (spec §7.5).
+ * - When the tool call is in the receipt, input_hash must equal SHA-256 of
+ *   canonical `{"tool", "args"}` (`_justification` removed). For the
+ *   TypeScript `inputs.tool` / `inputs.args` layout only, the historical
+ *   TypeScript commitment over `{"tool_name", "arguments"}` is also accepted
+ *   and reported with GATEWAY_TRIAD_HISTORICAL_TS_SHAPE. Both use `profile`,
+ *   the one profile governing the receipt's other evidence.
+ * - Without that material (hashes_only, redacted, truncated) nothing is
+ *   recomputed: GATEWAY_TRIAD_NOT_RECOMPUTED warning, never a match.
+ * reasoning_hash is not checked here.
+ */
+export function checkGatewayTriad(
+  receipt: Record<string, unknown>,
+  profile: ReceiptCanonicalProfile,
+): { present: boolean; recomputed: boolean; errors: string[]; warnings: string[] } {
+  const out = { present: false, recomputed: false, errors: [] as string[], warnings: [] as string[] };
+  const gw = isPlainObject(receipt.extensions) ? receipt.extensions["com.sanna.gateway"] : undefined;
+  const triad = isPlainObject(gw) ? gw.receipt_triad : undefined;
+  if (!isPlainObject(gw) || !isPlainObject(triad)) return out;
+  out.present = true;
+
+  const inputHash = triad.input_hash;
+  const actionHash = triad.action_hash;
+  if (typeof inputHash !== "string" || !HEX64_RE.test(inputHash)) {
+    out.errors.push(`input_hash has invalid format: '${String(inputHash ?? "")}'`);
+  }
+  if (typeof actionHash !== "string" || !HEX64_RE.test(actionHash)) {
+    out.errors.push(`action_hash has invalid format: '${String(actionHash ?? "")}'`);
+  }
+  if (triad.context_limitation === "gateway_boundary" && inputHash !== actionHash) {
+    out.errors.push(
+      "Gateway boundary violation: input_hash != action_hash " +
+        "(at gateway boundary these must be equal)",
+    );
+  }
+
+  const notRecomputed = (reason: string) =>
+    out.warnings.push(
+      `GATEWAY_TRIAD_NOT_RECOMPUTED: input_hash/action_hash were not ` +
+        `independently recomputed: ${reason}`,
+    );
+  const call = gatewayToolCall(receipt, gw);
+  if ("skip" in call) {
+    notRecomputed(call.skip);
+    return out;
+  }
+
+  const argsClean = Object.fromEntries(
+    Object.entries(call.args).filter(([k]) => k !== "_justification"),
+  );
+  let protocol = "";
+  let historical: string | null = null;
+  try {
+    protocol = hashReceiptObj({ tool: call.tool, args: argsClean }, profile);
+    historical = call.tsInputs
+      ? hashReceiptObj({ tool_name: call.tool, arguments: call.args }, profile)
+      : null;
+  } catch {
+    notRecomputed("arguments cannot be canonicalized");
+    return out;
+  }
+
+  out.recomputed = true;
+  if (inputHash === protocol) return out;
+  if (historical !== null && inputHash === historical) {
+    out.warnings.push(
+      "GATEWAY_TRIAD_HISTORICAL_TS_SHAPE: input_hash/action_hash match the " +
+        "historical TypeScript gateway commitment over {tool_name, arguments}, " +
+        "recomputed from inputs.tool/inputs.args; spec Section 7.2 receipts " +
+        "commit to {tool, args}",
+    );
+    return out;
+  }
+  out.errors.push(`input_hash mismatch: stored ${String(inputHash ?? "")}, recomputed ${protocol}`);
+  return out;
+}
+
 // ── Public API ───────────────────────────────────────────────────────
 
 /**
@@ -881,6 +1023,7 @@ export function checkGatewayRedactionMarkersCorrect(receipt: Record<string, unkn
  * 4. Content hash verification
  * 5. Status/count consistency
  * 6. Timestamp sanity
+ * 7. Gateway Receipt Triad input/action commitment (checkGatewayTriad)
  */
 export function verifyReceipt(
   receipt: Record<string, unknown>,
@@ -978,6 +1121,13 @@ export function verifyReceipt(
     warnings.push(...attribution.warnings);
   }
   allErrors.push(...checkGatewayRedactionMarkersCorrect(receipt)); // SAN-516 PR 3 of 3
+
+  // Gateway Receipt Triad input/action commitment (spec §7.2), under the
+  // same profile as the rest of the evidence.
+  const triad = checkGatewayTriad(receipt, evidence.profile);
+  if (triad.recomputed) checksPerformed.push("gateway_triad");
+  allErrors.push(...triad.errors);
+  warnings.push(...triad.warnings);
 
   // 5. Status/count consistency
   checksPerformed.push("status_consistency");
