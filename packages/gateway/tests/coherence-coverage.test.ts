@@ -208,7 +208,7 @@ afterEach(async () => {
 });
 
 describe("gateway coherence checks and invariants_scope", () => {
-  it("ordinary call: C1-C5 over the real output under the signed policy; limited scope names the unexecuted invariant", async () => {
+  it("ordinary call: only C2/C4/C5 run over the real output under the signed policy; limited scope names the unexecuted invariant", async () => {
     const setup = writeSetup();
     const client = await start(setup);
     const args = { text: "Your meeting room is booked for Thursday" };
@@ -222,18 +222,18 @@ describe("gateway coherence checks and invariants_scope", () => {
     expectSignedUnderPolicy(receipt, setup);
     expectTriadMatches(receipt, setup, "echo", args);
 
-    // Checks ran against the loaded policy and the observed output, not a
-    // placeholder: C2 / C5 report a constitution; C1 / C3 report no
-    // context / query was observed.
+    // Only checks whose inputs the gateway observes are recorded: C2 / C5
+    // against the loaded policy and C4 over the observed output. C1 / C3
+    // need a context / query not visible here, so they are absent, and the
+    // counts cover evaluated checks only (spec 2.4).
     const checks = receipt.checks as R[];
-    expect(checks.map((c) => c.check_id)).toEqual(["C1", "C2", "C3", "C4", "C5"]);
-    const details = Object.fromEntries(checks.map((c) => [c.check_id, c.details]));
-    expect(details.C1).toBe("No context provided — grounding check skipped");
-    expect(details.C2).toBe("No constitutional violations detected (structural check)");
-    expect(details.C3).toBe("No query provided — adherence check skipped");
-    expect(details.C4).toBe("Structural consistency check passed (semantic analysis not available)");
-    expect(details.C5).toBe("All structural constraints satisfied");
-    expect(receipt.checks_passed).toBe(5);
+    expect(checks.map((c) => c.check_id)).toEqual(["C2", "C4", "C5"]);
+    const passed = Object.fromEntries(checks.map((c) => [c.check_id, c.passed]));
+    expect(passed).toEqual({ C2: true, C4: true, C5: true });
+    expect(receipt.checks_passed).toBe(checks.filter((c) => c.passed).length);
+    expect(receipt.checks_failed).toBe(checks.filter((c) => !c.passed).length);
+    expect(receipt.checks_passed).toBe(3);
+    expect(receipt.checks_failed).toBe(0);
     expect(receipt.status).toBe("PASS");
     expect(receipt.enforcement).toBeUndefined();
 
@@ -257,7 +257,7 @@ describe("gateway coherence checks and invariants_scope", () => {
 
     const receipt = persistedCallReceipt();
     expectSignedUnderPolicy(receipt, setup);
-    expect((receipt.checks as R[]).map((c) => c.check_id)).toEqual(["C1", "C2", "C3", "C4", "C5"]);
+    expect((receipt.checks as R[]).map((c) => c.check_id)).toEqual(["C2", "C4", "C5"]);
     expect(receipt.invariants_scope).toBe("limited");
     expect((receipt.extensions as R)["com.sanna.coverage"]).toBeUndefined();
     expect(receipt.status).toBe("PASS");

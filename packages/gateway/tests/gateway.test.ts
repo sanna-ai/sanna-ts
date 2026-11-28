@@ -470,7 +470,7 @@ describe("SannaGateway", () => {
     expect(meta._sanna_receipt.enforcement_surface).toBe("gateway");
   }, 30_000);
 
-  // No declared custom invariants, but C1/C3 skip (no observed context /
+  // No declared custom invariants, but C1/C3 are not run (no observed context /
   // instruction), so a checked call receipt never claims "full" (spec 2.16.2).
   it("should emit receipt with invariants_scope = limited [SAN-213]", async () => {
     const { client } = await createTestClient(makeConfig());

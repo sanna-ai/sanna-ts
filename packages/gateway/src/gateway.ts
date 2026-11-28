@@ -22,7 +22,9 @@ import {
   evaluateAuthority,
   generateReceipt,
   signReceipt,
-  runCoherenceChecks,
+  checkC2ConstitutionalAlignment,
+  checkC4OutputConsistency,
+  checkC5ConstraintSatisfaction,
   loadPrivateKey,
   loadPublicKey,
   ReceiptStore,
@@ -113,7 +115,7 @@ function configModeToEnforcementLevel(
 }
 
 /**
- * The downstream output text suitable for C1-C5: a successful result made
+ * The downstream output text suitable for the output checks: a successful result made
  * only of text blocks with non-blank text. Anything else (error results,
  * non-text content, empty output) returns null and is not content-checked.
  */
@@ -707,7 +709,7 @@ export class SannaGateway {
 
     // Receipt Triad for a receipt carrying exactly `checks`, so the reasoning
     // hash always covers the check results that receipt records. Receipts
-    // emitted before forwarding have no observed output: no C1-C5 run for
+    // emitted before forwarding have no observed output: no checks run for
     // them and they are authority-only (spec 2.16.2 / 2.16.3).
     const triadFor = (checks: CheckResult[]): ReceiptTriad =>
       buildReceiptTriad(
@@ -951,17 +953,23 @@ export class SannaGateway {
     //    _buildReceipt; the agent still receives the raw result)
     const processedResult = toolResult;
 
-    // i. C1-C5 over the observed downstream output only, against the loaded
-    //    policy. The gateway observes no reasoning context or instruction, so
-    //    none is supplied (C1/C3 record themselves as skipped). Without a
+    // i. Only the checks whose inputs the gateway actually observes: C2, C4
+    //    and C5 over the observed downstream output against the loaded
+    //    policy. C1 (context) and C3 (query) need inputs not visible at this
+    //    boundary, so they are not run and not recorded -- checks_passed /
+    //    checks_failed count evaluated checks only (spec 2.4). Without a
     //    suitable text output nothing is checked: authority-only receipt.
     const outputText = observedOutputText(processedResult);
+    const checkOpts =
+      outputText === null ? null : { output: outputText, constitution: this._constitution };
     const checkResults =
-      outputText === null
+      checkOpts === null
         ? []
-        : this._privacySafeChecks(
-            runCoherenceChecks({ output: outputText, constitution: this._constitution }),
-          );
+        : this._privacySafeChecks([
+            checkC2ConstitutionalAlignment(checkOpts),
+            checkC4OutputConsistency(checkOpts),
+            checkC5ConstraintSatisfaction(checkOpts),
+          ]);
 
     // j. Generate receipt with triad
     const triad = triadFor(checkResults);
@@ -1094,11 +1102,12 @@ export class SannaGateway {
       content_mode_source: contentMode ? "local_config" : null,
       enforcementSurface: "gateway",
       // Spec 2.16.2: with checks, the scope is never "full" -- the gateway
-      // observes no reasoning context or instruction, so C1/C3 always skip.
+      // observes no reasoning context or instruction, so C1/C3 are not run.
       // With declared custom invariants generateReceipt derives "limited"
-      // plus com.sanna.coverage (C1-C5 carry no triggered_by, so each is
-      // reported not executed); with none there is nothing to enumerate, so
-      // "limited" is asserted directly (a caller floor, honored unchanged).
+      // plus com.sanna.coverage (C2/C4/C5 carry no triggered_by, so each
+      // declared invariant is reported not executed); with none there is
+      // nothing to enumerate, so "limited" is asserted directly (a caller
+      // floor, honored unchanged).
       invariantsScope: authorityOnly
         ? "authority_only"
         : declaredInvariantIds.length === 0
