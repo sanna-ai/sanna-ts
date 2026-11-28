@@ -16,6 +16,8 @@ import crypto, { type KeyObject } from "node:crypto";
 import {
   loadConstitution,
   verifyConstitutionSignature,
+  buildReceiptConstitutionRef,
+  computeConstitutionHash,
   evaluateAuthority,
   generateReceipt,
   signReceipt,
@@ -113,10 +115,11 @@ export class SannaGateway {
   private _constitution!: Constitution;
   private _signingKey: KeyObject | null = null;
   private _publicKey: KeyObject | null = null;
-  // Outcome of the startup constitution signature check: null when no
-  // public key is configured (not checked). Recorded in manifest
-  // constitution_ref.signature_verified.
-  private _constitutionSignatureVerified: boolean | null = null;
+  // constitution_ref for every gateway-generated receipt (calls, primary and
+  // FAIL session_manifest, invocation_anomaly), built once in start() from
+  // the loaded constitution and the configured author key. See
+  // _buildConstitutionRef.
+  private _constitutionRef: Record<string, unknown> | null = null;
   private _receiptStore: ReceiptStore | null = null;
   private _receiptSink: ReceiptSink | null = null;
   private _escalationStore: EscalationStore | null = null;
@@ -191,7 +194,6 @@ export class SannaGateway {
         this._constitution,
         this._publicKey,
       );
-      this._constitutionSignatureVerified = sigValid;
       if (!sigValid) {
         if (this._config.enforcement.mode === "enforced") {
           throw new Error(
@@ -204,6 +206,10 @@ export class SannaGateway {
       }
     }
     // If no public key configured, skip signature verification (opt-in feature)
+
+    // 2c. Receipt constitution_ref for the policy actually running, from the
+    // in-memory constitution and key loaded above (no second file read).
+    this._constitutionRef = this._buildConstitutionRef();
 
     // 3. Receipt store / sink
     if (this._config.receipts?.store_path) {
@@ -991,6 +997,7 @@ export class SannaGateway {
           },
       parent_receipts: parentReceipts,
       workflow_id: this._workflowId,
+      constitution_ref: this._receiptConstitutionRef(),
       content_mode: contentMode,
       content_mode_source: contentMode ? "local_config" : null,
       enforcementSurface: "gateway",
@@ -1030,34 +1037,40 @@ export class SannaGateway {
   }
 
   /**
-   * constitution_ref for session_manifest receipts (spec 2.6, 6.7): binds the
-   * manifest to the constitution in force at session start (verifier check
-   * manifest_constitution_ref_present).
+   * constitution_ref (spec 2.6) for the constitution this gateway is actually
+   * running, built by core's buildReceiptConstitutionRef -- the same helper
+   * the MCP server uses -- so every gateway receipt carries the exact
+   * author-signature reference (signature, key_id, signed_by, signed_at,
+   * scheme) that verifyReceiptRevisionLinkage compares.
    *
-   * Carries only the policy_hash the loaded constitution actually holds --
-   * the value its Ed25519 signature covers and that `sanna verify
-   * --constitution` and bundle verification compare against -- and only when
-   * it is schema-valid (16 or 64 lowercase hex). An unsigned constitution has
-   * no policy_hash: no placeholder ("" or a gateway-computed digest) is
-   * fabricated, so that manifest stays visibly unbound.
+   * signature_verified is the trusted-author result for the in-memory
+   * constitution under the configured public key (the same check start()
+   * runs): true / false when a key is configured, null when none is (not
+   * checked), "no_signature" for an unsigned constitution. It is never
+   * upgraded or downgraded relative to that check.
    *
-   * signature_verified states what start() established: true / false when a
-   * public key was configured, "no_signature" when the constitution carries
-   * no signature value, null when no key was configured (not checked).
+   * policy_hash: a stored policy_hash is always carried verbatim (a signed
+   * constitution's hash is what its signature covers; it is never
+   * recomputed). Only an unsigned constitution with no stored policy_hash
+   * gets core's computeConstitutionHash of the running policy, while still
+   * stating "no_signature", so its receipts name the policy they enforced
+   * without claiming any authorship. A signed constitution with no stored
+   * policy_hash is left as the helper reports it (no digest is substituted
+   * for one the signature would have to cover).
    */
-  private _manifestConstitutionRef(): Record<string, unknown> | undefined {
+  private _buildConstitutionRef(): Record<string, unknown> {
     const c = this._constitution;
-    const policyHash = c.policy_hash;
-    if (typeof policyHash !== "string" || !/^[a-f0-9]{16}([a-f0-9]{48})?$/.test(policyHash)) {
-      return undefined;
+    const ref = buildReceiptConstitutionRef(c, this._publicKey);
+    const stored = c.policy_hash;
+    if (ref.signature_verified === "no_signature" && (typeof stored !== "string" || stored === "")) {
+      ref.policy_hash = computeConstitutionHash(c);
     }
-    return {
-      document_id: `${c.identity.agent_name}/${c.schema_version}`,
-      policy_hash: policyHash,
-      signature_verified: c.provenance.signature?.value
-        ? this._constitutionSignatureVerified
-        : "no_signature",
-    };
+    return ref;
+  }
+
+  /** Per-receipt copy of the startup constitution_ref (never shared/mutated). */
+  private _receiptConstitutionRef(): Record<string, unknown> | undefined {
+    return this._constitutionRef ? { ...this._constitutionRef } : undefined;
   }
 
   private async _emitSessionManifest(): Promise<boolean> {
@@ -1065,7 +1078,7 @@ export class SannaGateway {
     // Namespaced names (e.g. "echo_echo") normalize differently from "echo" and
     // would not match constitution entries like cannot_execute: ["echo"].
     const mcpToolNames = this._allTools.map((t) => t.originalName);
-    const constitutionRef = this._manifestConstitutionRef();
+    const constitutionRef = this._receiptConstitutionRef();
 
     try {
       const manifestExt = generateManifest(
@@ -1123,7 +1136,7 @@ export class SannaGateway {
           checks: [],
           status: "FAIL",
           workflow_id: this._workflowId,
-          constitution_ref: constitutionRef,
+          constitution_ref: this._receiptConstitutionRef(),
           content_mode: this._contentMode,
           content_mode_source: this._contentMode ? "local_config" : null,
           enforcementSurface: "gateway",
@@ -1162,6 +1175,7 @@ export class SannaGateway {
       checks: [],
       status: "FAIL",
       parent_receipts: [this._manifestFullFingerprint!],
+      constitution_ref: this._receiptConstitutionRef(),
       enforcementSurface: "gateway",
       invariantsScope: "authority_only",
       event_type: "invocation_anomaly",

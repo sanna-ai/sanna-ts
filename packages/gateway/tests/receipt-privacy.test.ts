@@ -25,6 +25,9 @@
  *     hid this; every actual manifest / call / anomaly receipt is now held to
  *     the COMPLETE verdict (valid, zero errors), manifests additionally to the
  *     full receipt.schema.json, and anomalies to the receipt-set verdict.
+ *     Every gateway receipt (call, manifest, anomaly) now carries core's
+ *     buildReceiptConstitutionRef reference for the running policy, pinned
+ *     exactly for signed (author key != receipt key) and unsigned setups.
  *  6. When the primary manifest was never emitted (sink threw), anomaly
  *     parent_receipts pointed at that discarded receipt and never resolved.
  *  7. Redaction-marker original_hash ordered keys by UTF-16 code unit
@@ -70,6 +73,9 @@ import {
   signConstitution,
   saveConstitution,
   verifyConstitutionSignature,
+  verifyReceiptRevisionLinkage,
+  computeConstitutionHash,
+  getKeyId,
   LocalSQLiteSink,
 } from "@sanna-ai/core";
 import type { Receipt, ReceiptSink, SinkResult, KeyObject } from "@sanna-ai/core";
@@ -155,15 +161,29 @@ function writeGatewayYaml(opts: {
   receipts?: Record<string, unknown>;
   redaction?: Record<string, unknown>;
   authorityBoundaries?: unknown;
+  /** Leave the constitution unsigned (default: signed by the author key). */
+  unsigned?: boolean;
+  /**
+   * Which key is configured as constitution.public_key_path: the real author
+   * key (default), an unrelated key, or none (verification not attempted).
+   */
+  configuredAuthorKey?: "author" | "other" | "none";
+  mode?: "enforced" | "advisory" | "permissive";
 }): Setup {
   const constitutionPath = join(tmpDir, "constitution.yaml");
   writeFileSync(constitutionPath, constitutionYaml(opts.authorityBoundaries ?? null));
   const author = generateKeypair();
-  saveConstitution(
-    signConstitution(loadConstitution(constitutionPath), author.privateKey, "privacy-test-author"),
-    constitutionPath,
-  );
-  writeFileSync(join(tmpDir, "author-public.pem"), exportPublicKeyPem(author.publicKey));
+  if (!opts.unsigned) {
+    saveConstitution(
+      signConstitution(loadConstitution(constitutionPath), author.privateKey, "privacy-test-author"),
+      constitutionPath,
+    );
+  }
+  const configuredAuthorKey = opts.configuredAuthorKey ?? "author";
+  if (configuredAuthorKey !== "none") {
+    const pub = configuredAuthorKey === "author" ? author.publicKey : generateKeypair().publicKey;
+    writeFileSync(join(tmpDir, "author-public.pem"), exportPublicKeyPem(pub));
+  }
 
   const { privateKey, publicKey } = generateKeypair();
   writeFileSync(join(tmpDir, "private.pem"), exportPrivateKeyPem(privateKey));
@@ -173,9 +193,9 @@ function writeGatewayYaml(opts: {
       constitution: {
         path: "constitution.yaml",
         signing_key_path: "private.pem",
-        public_key_path: "author-public.pem",
+        ...(configuredAuthorKey !== "none" ? { public_key_path: "author-public.pem" } : {}),
       },
-      enforcement: { mode: "enforced", default_policy: "allow" },
+      enforcement: { mode: opts.mode ?? "enforced", default_policy: "allow" },
       ...(opts.receipts ? { receipts: opts.receipts } : {}),
       ...(opts.redaction ? { redaction: opts.redaction } : {}),
     },
@@ -745,11 +765,22 @@ describe("startup session_manifest evidence row (actual gateway, full signed ver
       expect(verifyConstitutionSignature(constitution, setup.authorPublicKey)).toBe(true);
       expect(constitution.policy_hash).toMatch(/^[a-f0-9]{64}$/);
       expect(constitution.identity.agent_name).toBe("privacy-test-agent");
-      expect(manifest.constitution_ref).toEqual({
+      const sig = constitution.provenance.signature!;
+      const expectedRef = {
         document_id: `privacy-test-agent/${constitution.schema_version}`,
         policy_hash: constitution.policy_hash,
+        signature: sig.value,
+        key_id: getKeyId(setup.authorPublicKey),
+        signed_by: "privacy-test-author",
+        signed_at: sig.signed_at,
+        scheme: "constitution_sig_v2",
         signature_verified: true,
-      });
+      };
+      expect(sig.value).toBeTruthy();
+      expect(expectedRef.key_id).not.toBe(getKeyId(setup.publicKey));
+      for (const r of [manifest, call, anomaly]) {
+        expect(r.constitution_ref, String(r.event_type ?? "call")).toEqual(expectedRef);
+      }
 
       // 2. Schema-compliant against the COMPLETE receipt schema (persisted + exported).
       expectFullSchemaValid(manifest, `${_label} manifest (persisted)`);
@@ -847,6 +878,96 @@ describe("startup session_manifest evidence row (actual gateway, full signed ver
     expect(oldOracleErrors).toEqual([]);
     expect(result.valid).toBe(false);
     expect(result.errors.some((e) => /constitution_ref\.policy_hash/.test(e))).toBe(true);
+  }, 30_000);
+});
+
+// ── constitution_ref on every gateway receipt (core helper reuse) ────
+
+describe("constitution_ref on actual gateway call / manifest / anomaly receipts", () => {
+  /** One session: suppressed call (anomaly) + allowed call, all persisted. */
+  async function recordSession(setup: Setup) {
+    const sink = new LocalSQLiteSink(setup.dbPath);
+    const client = await startFromYaml(setup.configPath, sink);
+    await client.listTools();
+    await client.callTool({ name: "echo_echo", arguments: { text: SAMPLE_TEXT } }); // suppressed -> anomaly
+    await client.callTool({ name: "echo_slow", arguments: { delay_ms: 1 } }); // allowed call
+    const all = persisted(sink);
+    const calls = callReceipts(all);
+    expect(calls).toHaveLength(1);
+    const receipts = {
+      manifest: onlyEvent(all, "session_manifest"),
+      anomaly: onlyEvent(all, "invocation_anomaly"),
+      call: calls[0],
+    };
+    // Every record: schema-valid and fully trusted under the RECEIPT key.
+    for (const [label, r] of Object.entries(receipts)) {
+      expectFullSchemaValid(r, label);
+      expectTrustedBoth(r, setup.publicKey, label);
+    }
+    expectReceiptSetTrusted(Object.values(receipts), setup.publicKey, "session");
+    return receipts;
+  }
+
+  it.each([
+    ["author key configured: verified", "author", "enforced", true, "verified"],
+    ["no author key configured: not checked", "none", "enforced", null, "mismatched"],
+    ["unrelated author key configured (advisory): verification failed", "other", "advisory", false, "mismatched"],
+  ] as const)(
+    "signed constitution, %s",
+    async (_label, configuredAuthorKey, mode, expectedVerified, expectedLinkage) => {
+      const setup = writeGatewayYaml({ authorityBoundaries: SUPPRESS_ECHO, configuredAuthorKey, mode });
+      // Constitution author and receipt signer are distinct keys.
+      expect(getKeyId(setup.authorPublicKey)).not.toBe(getKeyId(setup.publicKey));
+      const records = await recordSession(setup);
+
+      const constitution = loadConstitution(setup.constitutionPath);
+      expect(verifyConstitutionSignature(constitution, setup.authorPublicKey)).toBe(true);
+      const sig = constitution.provenance.signature!;
+      // The stored, author-signed policy_hash is carried verbatim.
+      const expectedRef = {
+        document_id: `privacy-test-agent/${constitution.schema_version}`,
+        policy_hash: constitution.policy_hash,
+        signature: sig.value,
+        key_id: getKeyId(setup.authorPublicKey),
+        signed_by: "privacy-test-author",
+        signed_at: sig.signed_at,
+        scheme: "constitution_sig_v2",
+        signature_verified: expectedVerified,
+      };
+      for (const [label, r] of Object.entries(records)) {
+        expect(r.constitution_ref, label).toEqual(expectedRef);
+        // Independent linkage oracle: real author key + real receipt key.
+        const linkage = verifyReceiptRevisionLinkage(r, constitution, setup.authorPublicKey, setup.publicKey);
+        expect(linkage.receipt_signature_verified, label).toBe(true);
+        expect(linkage.verdict, `${label}: ${linkage.errors.join("; ")}`).toBe(expectedLinkage);
+      }
+    },
+    30_000,
+  );
+
+  it("unsigned constitution (supported config, no author key): computed policy_hash, no_signature, no authorship claimed", async () => {
+    const setup = writeGatewayYaml({
+      authorityBoundaries: SUPPRESS_ECHO,
+      unsigned: true,
+      configuredAuthorKey: "none",
+    });
+    const records = await recordSession(setup);
+
+    const constitution = loadConstitution(setup.constitutionPath);
+    expect(constitution.provenance.signature ?? null).toBeNull();
+    expect(constitution.policy_hash ?? null).toBeNull();
+    const policyHash = computeConstitutionHash(constitution);
+    expect(policyHash).toMatch(/^[a-f0-9]{16}([a-f0-9]{48})?$/);
+
+    for (const [label, r] of Object.entries(records)) {
+      expect(r.constitution_ref, label).toEqual({
+        document_id: `privacy-test-agent/${constitution.schema_version}`,
+        policy_hash: policyHash,
+        signature_verified: "no_signature",
+      });
+      const linkage = verifyReceiptRevisionLinkage(r, constitution, setup.authorPublicKey, setup.publicKey);
+      expect(linkage.linked, label).toBe(false);
+    }
   }, 30_000);
 });
 
