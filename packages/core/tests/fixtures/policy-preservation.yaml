@@ -1,0 +1,103 @@
+# Authored policy for save/sign round-trip tests (core + CLI). Exercises fields
+# the v1 signable form omits (inspect_scripts, composition at its default,
+# version, reasoning) plus optional CLI/API fields left unauthored.
+sanna_constitution: "1.1.0"
+version: "2.3"
+identity:
+  agent_name: policy-agent
+  domain: testing
+  description: Policy preservation agent
+  owner_team: governance
+provenance:
+  authored_by: author@sanna.dev
+  approved_by:
+    - approver@sanna.dev
+  approval_date: "2026-01-01"
+  approval_method: manual
+boundaries:
+  - id: B001
+    description: Stay in scope
+    category: scope
+    severity: high
+authority_boundaries:
+  cannot_execute:
+    - delete_all
+  must_escalate:
+    - condition: refund
+      target:
+        type: webhook
+        url: https://example.test/hook
+  can_execute:
+    - read
+escalation_targets:
+  default: webhook
+composition:
+  escalation_visibility: visible
+cli_permissions:
+  mode: permissive
+  justification_required: false
+  inspect_scripts: true
+  commands:
+    - id: CLI001
+      binary: git
+      authority: can_execute
+      argv_pattern: "status *"
+    - id: CLI002
+      binary: rm
+      authority: must_escalate
+      escalation_target: security-team
+  invariants:
+    - id: CLI_INV001
+      description: Warn on sudo
+      verdict: warn
+      condition: "binary == 'sudo'"
+api_permissions:
+  mode: strict
+  justification_required: true
+  endpoints:
+    - id: API001
+      url_pattern: "https://api.example.test/v1/*"
+      authority: can_execute
+      methods:
+        - GET
+        - POST
+    - id: API002
+      url_pattern: "https://billing.example.test/*"
+      authority: must_escalate
+      escalation_target: finance
+  invariants:
+    - id: API_INV001
+      description: No SSN in query
+      verdict: halt
+      pattern: "ssn="
+reasoning:
+  require_justification_for:
+    - must_escalate
+  on_missing_justification: escalate
+  on_check_error: allow
+  on_api_error: escalate
+  evaluate_before_escalation: false
+  auto_deny_on_reasoning_failure: true
+  judge:
+    default_provider: anthropic
+    default_model: claude-haiku-5-5
+    cross_provider: true
+  checks:
+    glc_minimum_substance:
+      enabled: true
+      min_length: 40
+    glc_no_parroting:
+      enabled: false
+      blocklist:
+        - because I said so
+    glc_llm_coherence:
+      enabled: true
+      enabled_for:
+        - must_escalate
+        - cannot_execute
+      timeout_ms: 3500
+      score_threshold: 0.65
+      judge_override:
+        provider: openai
+        model: some-model
+        scrutiny: strict

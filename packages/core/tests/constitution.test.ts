@@ -1,14 +1,21 @@
-import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { resolve, join } from "node:path";
+import { tmpdir } from "node:os";
+import yaml from "js-yaml";
 import {
   loadConstitution,
   parseConstitution,
   verifyConstitutionSignature,
   computeFileContentHash,
   validateConstitutionData,
+  signConstitution,
+  saveConstitution,
+  computeCanonicalSignableJson,
 } from "../src/constitution.js";
-import { loadPublicKey } from "../src/crypto.js";
+import { loadPublicKey, generateKeypair } from "../src/crypto.js";
+import type { Constitution } from "../src/types.js";
+import { POLICY_PRESERVATION_YAML, policySemantics } from "./fixtures/policy-semantics.js";
 
 const FIXTURES = resolve(__dirname, "../../../spec/fixtures");
 const golden = JSON.parse(
@@ -483,5 +490,107 @@ describe("SAN-397: anomaly_tracking hash backward compat", () => {
     });
     expect(c.authority_boundaries!.anomaly_tracking?.cli).toBe(false);
     expect(c.authority_boundaries!.anomaly_tracking?.http).toBe(true);
+  });
+});
+
+// ── Policy preservation across sign → save → reload → verify ─────────
+//
+// saveConstitution previously serialized through the frozen v1 signable form,
+// which omits cli_permissions.inspect_scripts, composition at its default
+// value, version, and reasoning. A v2-signed constitution therefore lost
+// authored policy on save and no longer verified after reload.
+
+const authoredData = (): Record<string, any> =>
+  yaml.load(readFileSync(POLICY_PRESERVATION_YAML, "utf-8")) as Record<string, any>;
+
+describe("saveConstitution preserves authored policy (sign → save → reload → verify)", () => {
+  let tmpDir: string;
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "sanna-policy-preservation-"));
+  });
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function saveReload(c: Constitution, name = "c.yaml") {
+    const path = join(tmpDir, name);
+    saveConstitution(c, path);
+    const text = readFileSync(path, "utf-8");
+    return { reloaded: loadConstitution(path), raw: yaml.load(text) as Record<string, any>, text };
+  }
+
+  function signSaveReload(c: Constitution, signingVersion = 2) {
+    const keypair = generateKeypair("policy-preservation");
+    const signed = signConstitution(c, keypair.privateKey, "signer@sanna.dev", signingVersion);
+    return { keypair, signed, ...saveReload(signed) };
+  }
+
+  function expectSameSignable(a: Constitution, b: Constitution) {
+    for (const v of [1, 2]) {
+      expect(computeCanonicalSignableJson(a, v)).toBe(computeCanonicalSignableJson(b, v));
+    }
+  }
+
+  it.each([2, 1])("v%i: verifies after reload, matches authored semantics, re-saves stably", (v) => {
+    const original = parseConstitution(authoredData());
+    const { keypair, signed, reloaded, raw, text } = signSaveReload(original, v);
+
+    expect(verifyConstitutionSignature(reloaded, keypair.publicKey)).toBe(true);
+    expectSameSignable(reloaded, signed);
+    expect(policySemantics(reloaded)).toEqual(policySemantics(original));
+    // Thresholds persist in authored units, not signing basis points.
+    expect(raw.reasoning.checks.glc_llm_coherence.score_threshold).toBe(0.65);
+    // Unauthored optional CLI/API fields stay absent (no null injection; v1 bytes depend on it).
+    expect("escalation_target" in raw.cli_permissions.commands[0]).toBe(false);
+    expect("escalation_target" in raw.api_permissions.endpoints[0]).toBe(false);
+    expect(saveReload(reloaded, "again.yaml").text).toBe(text);
+  });
+
+  it.each(["glc_005_llm_coherence", "glc_llm_coherence"])(
+    "sparse %s keeps authored timeout_ms and judge_override",
+    (name) => {
+      const data = authoredData();
+      const authored = { timeout_ms: 4700, judge_override: { model: "custom-judge" } };
+      data.reasoning.checks = { [name]: authored };
+      const { keypair, reloaded, raw } = signSaveReload(parseConstitution(data));
+
+      expect(verifyConstitutionSignature(reloaded, keypair.publicKey)).toBe(true);
+      expect(reloaded.reasoning!.checks[name]).toMatchObject(authored);
+      expect(raw.reasoning.checks[name]).toMatchObject(authored);
+    },
+  );
+
+  it("checks without newly detected options keep their historical parsed shape", () => {
+    const data = authoredData();
+    data.reasoning.checks = {
+      glc_005_llm_coherence: { enabled: false },
+      glc_llm_coherence: { enabled: true, judge_override: null },
+      custom_check: { timeout_ms: 4700 },
+    };
+    expect(parseConstitution(data).reasoning!.checks).toEqual({
+      glc_005_llm_coherence: { enabled: false },
+      glc_llm_coherence: { enabled: true },
+      custom_check: { enabled: true },
+    });
+  });
+
+  it("absent composition stays absent", () => {
+    const data = authoredData();
+    delete data.composition;
+    const original = parseConstitution(data);
+    const { reloaded, raw } = saveReload(original);
+    expect("composition" in raw).toBe(false);
+    expect(reloaded.composition).toBeNull();
+    expectSameSignable(reloaded, original);
+  });
+
+  it("spec fixtures round-trip; legacy v1-signed minimal.yaml still verifies", () => {
+    for (const name of ["minimal.yaml", "full-featured.yaml", "with-authority-target.yaml"]) {
+      const original = loadConstitution(resolve(FIXTURES, "constitutions", name));
+      const { reloaded } = saveReload(original, name);
+      expect(policySemantics(reloaded)).toEqual(policySemantics(original));
+      expectSameSignable(reloaded, original);
+    }
+    expect(verifyConstitutionSignature(loadConstitution(join(tmpDir, "minimal.yaml")), pubKey)).toBe(true);
   });
 });

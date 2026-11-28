@@ -607,7 +607,13 @@ export function parseConstitution(data: Record<string, unknown>): Constitution {
     for (const [name, checkData] of Object.entries(checksRaw)) {
       if (checkData && typeof checkData === "object") {
         const enabled = Boolean(checkData.enabled ?? true);
-        if ("score_threshold" in checkData || "enabled_for" in checkData) {
+        // Sparse GLC-005 (numbered or alias name) authoring only timeout_ms and/or
+        // judge_override is also LLM coherence. Detection requires a non-null
+        // authored option so configs without one keep their historical shape.
+        const sparseLlmCoherence =
+          (_UNNUMBERED_TO_NUMBERED[name] ?? name) === "glc_005_llm_coherence" &&
+          (checkData.timeout_ms != null || checkData.judge_override != null);
+        if ("score_threshold" in checkData || "enabled_for" in checkData || sparseLlmCoherence) {
           const c: GLCLLMCoherenceConfig = {
             enabled,
             enabled_for: (checkData.enabled_for as string[]) ?? ["must_escalate"],
@@ -859,8 +865,11 @@ const _UNNUMBERED_TO_NUMBERED: Record<string, string> = {
   glc_llm_coherence: "glc_005_llm_coherence",
 };
 
-// Serialize ReasoningConfig for signing (mirrors Python's _reasoning_config_to_dict with for_signing=True)
-function _reasoningConfigToSignableDict(reasoning: ReasoningConfig): Record<string, unknown> {
+// Serialize ReasoningConfig (mirrors Python's _reasoning_config_to_dict).
+// forSigning=true converts glc_005 score_threshold to integer basis points for
+// deterministic canonical JSON; forSigning=false keeps authored file units
+// (float in [0,1]) so the persisted YAML reloads to the same policy.
+function _reasoningConfigToDict(reasoning: ReasoningConfig, forSigning: boolean): Record<string, unknown> {
   const checksDict: Record<string, Record<string, unknown>> = {};
   for (const [name, check] of Object.entries(reasoning.checks)) {
     const canonical = _UNNUMBERED_TO_NUMBERED[name] ?? name;
@@ -868,7 +877,7 @@ function _reasoningConfigToSignableDict(reasoning: ReasoningConfig): Record<stri
     for (const [k, v] of Object.entries(check)) {
       d[k] = v;
     }
-    if (canonical === "glc_005_llm_coherence" && "score_threshold" in check) {
+    if (forSigning && canonical === "glc_005_llm_coherence" && "score_threshold" in check) {
       // Convert float to basis points for deterministic canonical JSON (mirrors Python for_signing=True)
       d["score_threshold"] = Math.round((check as GLCLLMCoherenceConfig).score_threshold * 10000);
     }
@@ -1037,7 +1046,7 @@ function _constitutionToSignableDictV2(c: Constitution): Record<string, unknown>
 
   // v2: reasoning emitted when present
   if (c.reasoning != null) {
-    result.reasoning = _reasoningConfigToSignableDict(c.reasoning);
+    result.reasoning = _reasoningConfigToDict(c.reasoning, true);
   }
 
   return result;
@@ -1163,21 +1172,70 @@ export function signConstitution(
 }
 
 /**
+ * Build the persisted (YAML) form of a constitution. NOT a signing form —
+ * never canonicalize or sign this dict.
+ *
+ * Starts from the frozen v1 signable shape, which is the historical save output
+ * and keeps unauthored optional CLI/API fields absent rather than null (so v1
+ * signatures still verify after reload). It then adds the authored fields the
+ * v1 form omits, so policy covered by a v2 signature survives
+ * save → reload → verify and v1-signed files keep their full semantics:
+ *   - cli_permissions.inspect_scripts
+ *   - composition whenever present, including the default escalation_visibility
+ *     (v2 signs presence of the block itself)
+ *   - version when non-default (the loader defaults it to "1.0")
+ *   - reasoning, with thresholds in authored file units (not basis points)
+ * Neither v1 nor v2 canonicalization, nor policy_hash, is affected.
+ */
+function _constitutionToPersistedDict(c: Constitution): Record<string, unknown> {
+  const dict = _constitutionToSignableDictV1(c);
+
+  // Restore actual signature value (_constitutionToSignableDictV1 blanks it)
+  if (c.provenance.signature?.value) {
+    const prov = dict.provenance as Record<string, unknown>;
+    const sig = prov.signature as Record<string, unknown>;
+    sig.value = c.provenance.signature.value;
+  }
+
+  if (c.cli_permissions != null && c.cli_permissions.inspect_scripts !== undefined) {
+    const v1Cli = dict.cli_permissions as Record<string, unknown>;
+    dict.cli_permissions = {
+      mode: v1Cli.mode,
+      justification_required: v1Cli.justification_required,
+      inspect_scripts: c.cli_permissions.inspect_scripts,
+      commands: v1Cli.commands,
+      invariants: v1Cli.invariants,
+    };
+  }
+
+  // v1 already emits a non-default composition in place; append the default one.
+  if (c.composition != null && !("composition" in dict)) {
+    dict.composition = { escalation_visibility: c.composition.escalation_visibility ?? "visible" };
+  }
+
+  if (c.version != null && c.version !== "1.0") {
+    dict.version = c.version;
+  }
+
+  // js-yaml 4 omits undefined mapping values natively; nested values are kept as-is.
+  if (c.reasoning != null) {
+    dict.reasoning = _reasoningConfigToDict(c.reasoning, false);
+  }
+
+  return dict;
+}
+
+/**
  * Serialize a constitution to YAML and write to a file.
+ *
+ * The persisted form preserves all supported authored policy regardless of
+ * signature scheme; see _constitutionToPersistedDict.
  */
 export function saveConstitution(constitution: Constitution, path: string): void {
   const dir = dirname(path);
   if (dir) mkdirSync(dir, { recursive: true });
 
-  // signingVersion=1: preserve existing customer-visible YAML output (SAN-492)
-  const dict = constitutionToSignableDict(constitution, 1);
-
-  // Restore actual signature value (_constitutionToSignableDictV1 blanks it)
-  if (constitution.provenance.signature?.value) {
-    const prov = dict.provenance as Record<string, unknown>;
-    const sig = prov.signature as Record<string, unknown>;
-    sig.value = constitution.provenance.signature.value;
-  }
+  const dict = _constitutionToPersistedDict(constitution);
 
   // Use sanna_constitution instead of schema_version at top level
   const output: Record<string, unknown> = { sanna_constitution: dict.schema_version };

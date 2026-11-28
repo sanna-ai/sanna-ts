@@ -18,6 +18,7 @@ import {
   createBundle,
 } from "@sanna-ai/core";
 import type { Constitution, CheckResult } from "@sanna-ai/core";
+import { POLICY_PRESERVATION_YAML, policySemantics } from "../../core/tests/fixtures/policy-semantics.js";
 
 function makeConstitution(): Constitution {
   return {
@@ -145,6 +146,41 @@ describe("CLI Commands (unit tests via imports)", () => {
       expect(reloaded.provenance.signature).toBeTruthy();
       expect(reloaded.provenance.signature!.value).toBeTruthy();
       expect(verifyConstitutionSignature(reloaded, keypair.publicKey)).toBe(true);
+    });
+
+    it("sanna sign preserves authored policy and the output passes verify-constitution", async () => {
+      const { runSign } = await import("../src/commands/sign.js");
+      const { runVerifyConstitution } = await import("../src/commands/verify-constitution.js");
+      const keypair = generateKeypair("cli-policy");
+      const keyPath = join(tmpDir, "signer.key");
+      const pubPath = join(tmpDir, "signer.pub");
+      writeFileSync(keyPath, exportPrivateKeyPem(keypair.privateKey));
+      writeFileSync(pubPath, exportPublicKeyPem(keypair.publicKey));
+      const outputPath = join(tmpDir, "signed.yaml");
+
+      const logs: string[] = [];
+      const errs: string[] = [];
+      const origLog = console.log;
+      const origErr = console.error;
+      console.log = (...args: unknown[]) => logs.push(args.join(" "));
+      console.error = (...args: unknown[]) => errs.push(args.join(" "));
+      try {
+        process.exitCode = 0;
+        await runSign(POLICY_PRESERVATION_YAML, { privateKey: keyPath, signedBy: "signer@sanna.dev", output: outputPath });
+        await runVerifyConstitution(outputPath, { publicKey: pubPath });
+      } finally {
+        console.log = origLog;
+        console.error = origErr;
+      }
+      expect(errs).toEqual([]);
+      expect(process.exitCode).toBe(0);
+      expect(logs.join("\n")).toContain("Status:    VERIFIED");
+      expect(logs.join("\n")).toContain("scheme=constitution_sig_v2");
+
+      // Persisted semantics match the authored rules (signature/policy_hash aside).
+      expect(policySemantics(loadConstitution(outputPath))).toEqual(
+        policySemantics(loadConstitution(POLICY_PRESERVATION_YAML)),
+      );
     });
   });
 
