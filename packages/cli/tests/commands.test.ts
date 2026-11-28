@@ -182,6 +182,70 @@ describe("CLI Commands (unit tests via imports)", () => {
         policySemantics(loadConstitution(POLICY_PRESERVATION_YAML)),
       );
     });
+
+    it("verify-constitution rejects a v1 signature alongside unsigned extended rules", async () => {
+      const { runVerifyConstitution } = await import("../src/commands/verify-constitution.js");
+      const keypair = generateKeypair("cli-v1-guard");
+      const pubPath = join(tmpDir, "v1.pub");
+      writeFileSync(pubPath, exportPublicKeyPem(keypair.publicKey));
+
+      // Legacy v1 signature over v1-only policy (inspect_scripts at its default).
+      const base: Constitution = {
+        ...makeConstitution(),
+        cli_permissions: { mode: "strict", justification_required: true, inspect_scripts: false, commands: [], invariants: [] },
+      };
+      const signed = signConstitution(base, keypair.privateKey, "test@sanna.dev", 1);
+      const v1Path = join(tmpDir, "v1.yaml");
+      saveConstitution(signed, v1Path);
+
+      // Same file with inspect_scripts enabled and reasoning appended after signing;
+      // neither changes the frozen v1 bytes, so only the guard can catch it.
+      const extended = yaml.load(readFileSync(v1Path, "utf-8")) as Record<string, any>;
+      extended.cli_permissions.inspect_scripts = true;
+      extended.reasoning = { require_justification_for: ["must_escalate"], checks: {} };
+      const extPath = join(tmpDir, "v1-extended.yaml");
+      writeFileSync(extPath, yaml.dump(extended));
+
+      const run = async (path: string) => {
+        const logs: string[] = [];
+        const errs: string[] = [];
+        const origLog = console.log;
+        const origErr = console.error;
+        console.log = (...args: unknown[]) => logs.push(args.join(" "));
+        console.error = (...args: unknown[]) => errs.push(args.join(" "));
+        try {
+          process.exitCode = 0;
+          await runVerifyConstitution(path, { publicKey: pubPath });
+          return { logs: logs.join("\n"), errs: errs.join("\n"), code: process.exitCode };
+        } finally {
+          console.log = origLog;
+          console.error = origErr;
+          process.exitCode = 0;
+        }
+      };
+
+      const ok = await run(v1Path);
+      expect(ok.code).toBe(0);
+      expect(ok.logs).toContain("scheme=constitution_sig_v1");
+      expect(ok.logs).toContain("Status:    VERIFIED");
+
+      const bad = await run(extPath);
+      expect(bad.code).toBe(1);
+      expect(bad.logs).not.toContain("VERIFIED");
+      expect(bad.errs).toContain("constitution_sig_v1 does not cover");
+      expect(bad.errs).toContain("reasoning");
+      expect(bad.errs).toContain("cli_permissions.inspect_scripts");
+    });
+
+    it("explicit v1 signing of extended policy throws; default signing stays v2", () => {
+      const keypair = generateKeypair("cli-v1-sign");
+      const authored = loadConstitution(POLICY_PRESERVATION_YAML);
+      expect(() => signConstitution(authored, keypair.privateKey, "test@sanna.dev", 1)).toThrow(
+        /constitution_sig_v1 cannot bind/,
+      );
+      const signed = signConstitution(authored, keypair.privateKey, "test@sanna.dev");
+      expect(signed.provenance.signature!.scheme).toBe("constitution_sig_v2");
+    });
   });
 
   describe("verify", () => {

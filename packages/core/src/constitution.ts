@@ -1067,6 +1067,35 @@ function _parseSigningVersion(scheme: string): number {
 }
 
 /**
+ * List authored controls present on `c` that the frozen v1 signable form does
+ * not bind, using the same default normalization as the loader and the v1/v2
+ * signable forms:
+ *   - reasoning: any reasoning block (v1 never emits it)
+ *   - cli_permissions.inspect_scripts: only when enabled (false/absent is the
+ *     loader default and behaves identically)
+ *   - version: only when non-default (the loader defaults it to "1.0")
+ *   - composition: an explicit block at the default ("visible") escalation
+ *     visibility. The block is authored policy (v2 signs its presence) but v1
+ *     emits composition only when non-default ("suppressed"), which v1 binds.
+ *
+ * Empty for policy the v1 form fully represents (e.g. historical v1 fixtures).
+ */
+export function listV1UnboundControls(c: Constitution): string[] {
+  const unbound: string[] = [];
+  if (c.reasoning != null) unbound.push("reasoning");
+  // Exact complement of the v1 emit condition: any present block v1 leaves out.
+  const ev = c.composition?.escalation_visibility;
+  if (c.composition != null && !(ev && ev !== "visible")) {
+    unbound.push("composition");
+  }
+  if (c.cli_permissions != null && c.cli_permissions.inspect_scripts) {
+    unbound.push("cli_permissions.inspect_scripts");
+  }
+  if (c.version != null && c.version !== "1.0") unbound.push("version");
+  return unbound;
+}
+
+/**
  * Build the signable dict for a constitution.
  *
  * signingVersion=1 dispatches to the frozen v1 form (legacy verification).
@@ -1098,6 +1127,12 @@ export function computeCanonicalSignableJson(constitution: Constitution, signing
  * the boolean return contract for callers).
  *
  * Returns false for unsigned constitutions.
+ *
+ * A constitution_sig_v1 signature is trusted only for policy the frozen v1
+ * form fully binds. If the constitution also carries controls v1 omits (see
+ * listV1UnboundControls), those rules are unsigned — the Ed25519 check alone
+ * would still pass — so verification returns false. Historical v1-only
+ * constitutions are unaffected.
  */
 export function verifyConstitutionSignature(
   constitution: Constitution,
@@ -1112,6 +1147,7 @@ export function verifyConstitutionSignature(
   let signableDict: Record<string, unknown>;
   try {
     const version = _parseSigningVersion(sig.scheme);
+    if (version === 1 && listV1UnboundControls(constitution).length > 0) return false;
     signableDict = constitutionToSignableDict(constitution, version);
   } catch {
     // Unrecognized scheme, malformed scheme, or unsupported version: not verifiable
@@ -1131,7 +1167,9 @@ export function verifyConstitutionSignature(
  * Compute policy_hash and add Ed25519 signature to a constitution.
  *
  * signingVersion defaults to 2 (SAN-492). Pass signingVersion=1 only to
- * re-sign legacy constitutions under the v1 canonical form.
+ * re-sign legacy constitutions under the v1 canonical form. v1 signing throws
+ * if the constitution carries authored controls the frozen v1 form omits
+ * (see listV1UnboundControls), since the signature could not bind them.
  *
  * Returns a new constitution object with provenance.signature populated.
  */
@@ -1141,6 +1179,16 @@ export function signConstitution(
   signedBy: string,
   signingVersion: number = 2,
 ): Constitution {
+  if (signingVersion === 1) {
+    const unbound = listV1UnboundControls(constitution);
+    if (unbound.length > 0) {
+      throw new Error(
+        `constitution_sig_v1 cannot bind authored controls its frozen form omits: ` +
+          `${unbound.join(", ")}. Sign with signing version 2 instead.`,
+      );
+    }
+  }
+
   const keyId = getKeyId(privateKey);
 
   const sigBlock: ConstitutionSignature = {
@@ -1179,7 +1227,9 @@ export function signConstitution(
  * and keeps unauthored optional CLI/API fields absent rather than null (so v1
  * signatures still verify after reload). It then adds the authored fields the
  * v1 form omits, so policy covered by a v2 signature survives
- * save → reload → verify and v1-signed files keep their full semantics:
+ * save → reload → verify and no authored rule is silently dropped (a v1
+ * signature never covers these; verifyConstitutionSignature rejects v1
+ * signatures alongside them rather than losing them on save):
  *   - cli_permissions.inspect_scripts
  *   - composition whenever present, including the default escalation_visibility
  *     (v2 signs presence of the block itself)

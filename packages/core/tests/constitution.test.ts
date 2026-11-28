@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { tmpdir } from "node:os";
 import yaml from "js-yaml";
@@ -531,9 +531,9 @@ describe("saveConstitution preserves authored policy (sign → save → reload �
     }
   }
 
-  it.each([2, 1])("v%i: verifies after reload, matches authored semantics, re-saves stably", (v) => {
+  it("v2: verifies after reload, matches authored semantics, re-saves stably", () => {
     const original = parseConstitution(authoredData());
-    const { keypair, signed, reloaded, raw, text } = signSaveReload(original, v);
+    const { keypair, signed, reloaded, raw, text } = signSaveReload(original, 2);
 
     expect(verifyConstitutionSignature(reloaded, keypair.publicKey)).toBe(true);
     expectSameSignable(reloaded, signed);
@@ -592,5 +592,160 @@ describe("saveConstitution preserves authored policy (sign → save → reload �
       expectSameSignable(reloaded, original);
     }
     expect(verifyConstitutionSignature(loadConstitution(join(tmpDir, "minimal.yaml")), pubKey)).toBe(true);
+  });
+});
+
+// ── v1 signing guard ─────────────────────────────────────────────────
+//
+// The frozen v1 signable form omits reasoning, enabled inspect_scripts, a
+// non-default version, and an explicit default-visible composition block (all
+// authored v2 policy). New v1 signing must refuse them, and verification must
+// not present a v1 signature as covering them when they appear alongside it.
+
+/** Authored policy restricted to what the frozen v1 form binds. */
+const v1OnlyData = (): Record<string, any> => {
+  const data = authoredData();
+  delete data.reasoning;
+  delete data.version;
+  delete data.composition;
+  data.cli_permissions.inspect_scripts = false;
+  return data;
+};
+
+type Author = (d: Record<string, any>) => void;
+const V1_UNBOUND: Array<[string, Author]> = [
+  ["reasoning", (d) => { d.reasoning = authoredData().reasoning; }],
+  ["version", (d) => { d.version = "2.3"; }],
+  ["composition", (d) => { d.composition = { escalation_visibility: "visible" }; }],
+];
+
+describe("signConstitution — explicit v1 refuses controls its frozen form omits", () => {
+  const keypair = generateKeypair("v1-guard");
+
+  it.each([
+    ...V1_UNBOUND,
+    ["cli_permissions.inspect_scripts", (d: Record<string, any>) => { d.cli_permissions.inspect_scripts = true; }],
+  ] as Array<[string, Author]>)("rejects authored %s", (field, author) => {
+    const data = v1OnlyData();
+    author(data);
+    const c = parseConstitution(data);
+    expect(() => signConstitution(c, keypair.privateKey, "signer@sanna.dev", 1)).toThrow(field);
+    // Rejection is v1-specific; the default (v2) still signs and verifies.
+    const signedV2 = signConstitution(c, keypair.privateKey, "signer@sanna.dev");
+    expect(signedV2.provenance.signature!.scheme).toBe("constitution_sig_v2");
+    expect(verifyConstitutionSignature(signedV2, keypair.publicKey)).toBe(true);
+  });
+
+  it("lists every omitted control and leaves the input untouched", () => {
+    const c = parseConstitution(authoredData());
+    const before = structuredClone(c);
+    let message = "";
+    try {
+      signConstitution(c, keypair.privateKey, "signer@sanna.dev", 1);
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    for (const field of ["reasoning", "cli_permissions.inspect_scripts", "version", "composition"]) {
+      expect(message).toContain(field);
+    }
+    expect(c).toEqual(before);
+  });
+
+  it("permits loader-default values: version 1.0, inspect_scripts false or absent", () => {
+    const data = v1OnlyData();
+    data.version = "1.0";
+    for (const inspect of [false, undefined]) {
+      data.cli_permissions.inspect_scripts = inspect;
+      const signed = signConstitution(parseConstitution(data), keypair.privateKey, "signer@sanna.dev", 1);
+      expect(signed.provenance.signature!.scheme).toBe("constitution_sig_v1");
+      expect(verifyConstitutionSignature(signed, keypair.publicKey)).toBe(true);
+    }
+  });
+
+  it("permits non-default composition, which the v1 form binds", () => {
+    const data = v1OnlyData();
+    data.composition = { escalation_visibility: "suppressed" };
+    const signed = signConstitution(parseConstitution(data), keypair.privateKey, "signer@sanna.dev", 1);
+    expect(verifyConstitutionSignature(signed, keypair.publicKey)).toBe(true);
+    const stripped = structuredClone(signed);
+    stripped.composition = null; // v1 bytes bind "suppressed", so removing it breaks the signature
+    expect(verifyConstitutionSignature(stripped, keypair.publicKey)).toBe(false);
+  });
+
+  it("v1 legacy re-sign of v1-only policy round-trips through save → reload → verify", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "sanna-v1-guard-"));
+    try {
+      const original = parseConstitution(v1OnlyData());
+      const signed = signConstitution(original, keypair.privateKey, "signer@sanna.dev", 1);
+      const path = join(tmpDir, "v1.yaml");
+      saveConstitution(signed, path);
+      const reloaded = loadConstitution(path);
+      expect(verifyConstitutionSignature(reloaded, keypair.publicKey)).toBe(true);
+      expect(policySemantics(reloaded)).toEqual(policySemantics(original));
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("verifyConstitutionSignature — v1 signatures do not cover extended rules", () => {
+  let tmpDir: string;
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "sanna-v1-verify-"));
+  });
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  /** Write a YAML document with extra unsigned top-level/nested rules appended, then load it. */
+  function loadWith(data: Record<string, any>, name: string): Constitution {
+    const path = join(tmpDir, name);
+    writeFileSync(path, yaml.dump(data, { lineWidth: -1, noRefs: true }), "utf-8");
+    return loadConstitution(path);
+  }
+
+  const minimalData = (): Record<string, any> =>
+    yaml.load(readFileSync(minimalPath, "utf-8")) as Record<string, any>;
+
+  it("real historical v1-signed minimal.yaml still verifies", () => {
+    expect(verifyConstitutionSignature(loadConstitution(minimalPath), pubKey)).toBe(true);
+    expect(verifyConstitutionSignature(loadWith(minimalData(), "as-is.yaml"), pubKey)).toBe(true);
+  });
+
+  it("historical v1 signature with explicit default version still verifies", () => {
+    const data = minimalData();
+    data.version = "1.0";
+    expect(verifyConstitutionSignature(loadWith(data, "defaults.yaml"), pubKey)).toBe(true);
+  });
+
+  it.each(V1_UNBOUND)("historical v1 signature + unsigned %s is not trusted", (_field, extend) => {
+    const original = loadConstitution(minimalPath);
+    const data = minimalData();
+    extend(data);
+    const extended = loadWith(data, "extended.yaml");
+    // The extension is invisible to the frozen v1 bytes, so the raw Ed25519 check
+    // alone would pass; verification must still refuse it.
+    expect(computeCanonicalSignableJson(extended, 1)).toBe(computeCanonicalSignableJson(original, 1));
+    expect(verifyConstitutionSignature(extended, pubKey)).toBe(false);
+  });
+
+  it("newly v1-signed policy + later enabled inspect_scripts is not trusted; explicit false is", () => {
+    const keypair = generateKeypair("v1-verify");
+    const signed = signConstitution(parseConstitution(v1OnlyData()), keypair.privateKey, "signer@sanna.dev", 1);
+    const path = join(tmpDir, "signed.yaml");
+    saveConstitution(signed, path);
+    expect(verifyConstitutionSignature(loadConstitution(path), keypair.publicKey)).toBe(true);
+
+    const savedData = yaml.load(readFileSync(path, "utf-8")) as Record<string, any>;
+
+    const withInspect = structuredClone(savedData);
+    withInspect.cli_permissions.inspect_scripts = true;
+    const inspectLoaded = loadWith(withInspect, "inspect.yaml");
+    expect(computeCanonicalSignableJson(inspectLoaded, 1)).toBe(computeCanonicalSignableJson(signed, 1));
+    expect(verifyConstitutionSignature(inspectLoaded, keypair.publicKey)).toBe(false);
+
+    const withExplicitFalse = structuredClone(savedData);
+    withExplicitFalse.cli_permissions.inspect_scripts = false;
+    expect(verifyConstitutionSignature(loadWith(withExplicitFalse, "false.yaml"), keypair.publicKey)).toBe(true);
   });
 });

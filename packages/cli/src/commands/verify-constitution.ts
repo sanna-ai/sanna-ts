@@ -2,6 +2,7 @@ import { Command } from "commander";
 import {
   loadConstitution,
   verifyConstitutionSignature,
+  listV1UnboundControls,
   computeFileContentHash,
   loadPublicKey,
 } from "@sanna-ai/core";
@@ -39,6 +40,15 @@ export async function runVerifyConstitution(
   }
 
   const valid = verifyConstitutionSignature(constitution, publicKey);
+  const v1Unbound = sig.scheme === "constitution_sig_v1" ? listV1UnboundControls(constitution) : [];
+  if (!valid && v1Unbound.length > 0) {
+    console.error(
+      `Signature: FAILED — constitution_sig_v1 does not cover authored ${v1Unbound.join(", ")}; ` +
+        `these rules are unsigned. Re-sign with signing version 2.`,
+    );
+    process.exitCode = 1;
+    return;
+  }
   if (!valid) {
     console.error("Signature: FAILED — signature does not match public key.");
     process.exitCode = 1;

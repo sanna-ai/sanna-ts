@@ -48,6 +48,7 @@ export {
   parseConstitution,
   validateConstitutionData,
   verifyConstitutionSignature,
+  listV1UnboundControls,
   computeFileContentHash,
   signConstitution,
   saveConstitution,
