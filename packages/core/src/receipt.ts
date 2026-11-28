@@ -26,7 +26,7 @@ import type { Receipt, CheckResult, ReceiptSignature, ContentMode } from "./type
 
 export const SPEC_VERSION = "1.5";
 export const CHECKS_VERSION = "10"; // SAN-370 v1.5: agent_identity_hash at field 21
-export const TOOL_VERSION = "1.5.2"; // SAN-863: derive invariants_scope from observed execution
+export const TOOL_VERSION = "1.6.0"; // 1.6.0 candidate: minor bump (fingerprint-affecting release; no patch per versioning rule)
 export const TOOL_NAME = "sanna-ts"; // v1.4: canonical SDK identity per spec §2.17
 
 // ── Fingerprint computation ──────────────────────────────────────────

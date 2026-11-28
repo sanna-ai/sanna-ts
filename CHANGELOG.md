@@ -3,6 +3,22 @@
 All notable changes to the sanna-ts SDK are documented here.
 Format: Keep a Changelog. Versioning: Semantic Versioning.
 
+## [1.6.0] -- Unreleased (release candidate; not published)
+
+Candidate entry for coordinator consolidation at integration; the
+`[Unreleased]` sections below are expected to fold into it. Minor bump because
+the release carries fingerprint-affecting changes, which the versioning rule
+forbids in a patch release. `SPEC_VERSION` / `CHECKS_VERSION` unchanged in
+this checkout.
+
+### Changed
+- All four packages 1.5.2 -> 1.6.0; internal `@sanna-ai/*` dependency floors -> `^1.6.0`; core `TOOL_VERSION` -> `1.6.0`.
+- Dependency floors for direct callers: `@modelcontextprotocol/sdk` `^1.32.0` (gateway, mcp-server, cli -- `sanna gateway` imports its stdio transport), `adm-zip` `^0.6.1` (core), `js-yaml` `^4.3.2` (core, cli, gateway, mcp-server -- optional YAML config loader). Root (repo-lock-only) overrides raised to the reported patched floors and `@hono/node-server` moved to `^2.1.3`; see `overridesRationale`.
+
+### Added
+- `@sanna-ai/cli`: dedicated `sanna-verify` bin -- the existing `verify` command as a standalone, verify-only entry (`dist/sanna-verify.js`); same options, output and exit status as `sanna verify`. No generate/sign/keygen/bundle/gateway dispatch.
+- `docs/verifier-first-staging.md`: reader-first staging runbook and the limits of the command-level guarantee.
+
 ## [Unreleased] -- receipt Unicode key order (spec §3.1)
 
 ### Fixed

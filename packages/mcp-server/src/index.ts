@@ -28,11 +28,11 @@ async function loadConfigFile(): Promise<Partial<SannaMCPConfig>> {
     }
   }
 
-  // Try YAML config (only if js-yaml available through @sanna-ai/core's dep)
+  // YAML config. js-yaml is a direct runtime dependency of this package.
   const yamlPath = resolve("sanna-mcp.yaml");
   if (existsSync(yamlPath)) {
     try {
-      // Dynamic import to avoid hard dependency
+      // Loaded lazily, only when a YAML config file is present.
       const yaml = await import("js-yaml");
       const raw = readFileSync(yamlPath, "utf-8");
       const data = yaml.load(raw) as Record<string, unknown>;
