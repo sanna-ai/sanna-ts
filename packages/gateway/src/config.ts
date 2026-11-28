@@ -189,20 +189,12 @@ export function validateGatewayConfig(config: GatewayConfig): void {
     }
   }
 
-  // Receipts content_mode (spec 2.14). Fail closed on unknown values: a typo
-  // such as "redact" must not silently fall back to cleartext manifest names.
-  if (config.receipts && config.receipts.content_mode !== undefined) {
-    const cm: unknown = config.receipts.content_mode;
-    if (typeof cm !== "string" || !VALID_CONTENT_MODES.has(cm)) {
-      throw new GatewayConfigError(
-        `Invalid receipts.content_mode: ${JSON.stringify(cm)}. ` +
-        `Must be one of: full, redacted, hashes_only`,
-      );
-    }
-  }
-
-  // Call-receipt privacy precedence (throws on contradictory settings).
-  resolveCallReceiptPrivacy(config);
+  // Receipt privacy (spec 2.14): receipts.content_mode + redaction.*. The same
+  // validator runs at SannaGateway construction and start(), so programmatic
+  // configs get identical fail-closed checks. Throws on unknown / non-string
+  // modes, unknown or non-string redaction.fields entries, non-boolean
+  // redaction.enabled, and contradictory combinations.
+  resolveReceiptPrivacySettings(config);
 
   // Circuit breaker
   if (config.circuit_breaker) {
@@ -233,6 +225,133 @@ export type CallReceiptPrivacy =
   | { kind: "hashes_only" };
 
 const ALL_REDACTION_FIELDS: ReadonlyArray<RedactionField> = ["arguments", "result_text"];
+const VALID_REDACTION_FIELDS: ReadonlySet<string> = new Set(ALL_REDACTION_FIELDS);
+
+export type ReceiptContentMode = "full" | "redacted" | "hashes_only";
+
+/** Validated receipt privacy settings (see resolveReceiptPrivacySettings). */
+export interface ReceiptPrivacySettings {
+  /** receipts.content_mode as requested; null when omitted. */
+  contentMode: ReceiptContentMode | null;
+  /** Effective treatment of tool-call receipt content. */
+  call: CallReceiptPrivacy;
+}
+
+/** Error-message rendering that never throws (BigInt, symbols, cycles). */
+function describeConfigValue(value: unknown): string {
+  if (value === undefined) return "undefined";
+  if (typeof value === "bigint") return `${value}n`;
+  if (typeof value === "symbol" || typeof value === "function") return String(value);
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return Object.prototype.toString.call(value);
+  }
+}
+
+function isMapping(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validate receipts.content_mode. Only undefined means "omitted" (raw
+ * default); anything else -- including an explicit null from a programmatic
+ * / plain-JS caller -- must be exactly one of the documented strings. YAML
+ * `content_mode: null` is normalized to omitted by loadGatewayConfig, not here.
+ */
+function parseContentMode(value: unknown): ReceiptContentMode | null {
+  if (value === undefined) return null;
+  if (typeof value !== "string" || !VALID_CONTENT_MODES.has(value)) {
+    throw new GatewayConfigError(
+      `Invalid receipts.content_mode: ${describeConfigValue(value)}. ` +
+      `Must be one of: full, redacted, hashes_only`,
+    );
+  }
+  return value as ReceiptContentMode;
+}
+
+/**
+ * Validate and normalize a redaction block (shared by the YAML loader and
+ * programmatic SannaGateway configs). Returns undefined when the block is
+ * omitted (undefined / null). Fail-closed rules:
+ *
+ *   - the block must be a mapping (not an array, boolean, string, ...);
+ *   - enabled: boolean; omitted / null -> false;
+ *   - mode: exactly "hash_only"; omitted / null -> "hash_only";
+ *   - fields: an array whose EVERY entry is exactly "arguments" or
+ *     "result_text" (a single unknown or non-string entry rejects the whole
+ *     block -- it is never silently dropped); omitted / null / [] -> both.
+ */
+export function parseRedactionConfig(value: unknown): GatewayConfig["redaction"] {
+  if (value === undefined || value === null) return undefined;
+  if (!isMapping(value)) {
+    throw new GatewayConfigError(
+      `Invalid redaction: ${describeConfigValue(value)}. ` +
+      `Expected a mapping with enabled, mode and fields`,
+    );
+  }
+
+  const enabledRaw = value.enabled;
+  if (enabledRaw !== undefined && enabledRaw !== null && typeof enabledRaw !== "boolean") {
+    throw new GatewayConfigError(
+      `Invalid redaction.enabled: ${describeConfigValue(enabledRaw)}. Must be true or false`,
+    );
+  }
+
+  const modeRaw = value.mode;
+  if (modeRaw !== undefined && modeRaw !== null && modeRaw !== "hash_only") {
+    const shown = typeof modeRaw === "string" ? `'${modeRaw}'` : describeConfigValue(modeRaw);
+    throw new GatewayConfigError(
+      `Unsupported redaction.mode ${shown}. Only 'hash_only' is implemented; 'pattern_redact' is reserved for future use.`,
+    );
+  }
+
+  const fieldsRaw = value.fields;
+  let fields: RedactionField[];
+  if (fieldsRaw === undefined || fieldsRaw === null) {
+    fields = [...ALL_REDACTION_FIELDS];
+  } else if (!Array.isArray(fieldsRaw)) {
+    throw new GatewayConfigError(
+      `Invalid redaction.fields: ${describeConfigValue(fieldsRaw)}. ` +
+      `Must be a list containing only: arguments, result_text`,
+    );
+  } else {
+    fields = [];
+    // Index loop (not map/filter) so sparse-array holes are seen as undefined.
+    for (let i = 0; i < fieldsRaw.length; i++) {
+      const f: unknown = fieldsRaw[i];
+      if (typeof f !== "string" || !VALID_REDACTION_FIELDS.has(f)) {
+        throw new GatewayConfigError(
+          `Invalid redaction.fields[${i}]: ${describeConfigValue(f)}. ` +
+          `Must be one of: arguments, result_text`,
+        );
+      }
+      fields.push(f as RedactionField);
+    }
+    if (fields.length === 0) fields = [...ALL_REDACTION_FIELDS];
+  }
+
+  return { enabled: enabledRaw === true, mode: "hash_only", fields };
+}
+
+/**
+ * Validate receipts.content_mode and redaction.* exactly as supplied (YAML or
+ * programmatic / plain-JS config) and resolve the effective receipt privacy.
+ * Throws GatewayConfigError; never coerces or drops a requested value.
+ */
+export function resolveReceiptPrivacySettings(config: GatewayConfig): ReceiptPrivacySettings {
+  const receiptsRaw: unknown = (config as { receipts?: unknown }).receipts;
+  if (receiptsRaw !== undefined && receiptsRaw !== null && !isMapping(receiptsRaw)) {
+    throw new GatewayConfigError(
+      `Invalid receipts: ${describeConfigValue(receiptsRaw)}. Expected a mapping`,
+    );
+  }
+  const contentMode = parseContentMode(
+    isMapping(receiptsRaw) ? receiptsRaw.content_mode : undefined,
+  );
+  const redaction = parseRedactionConfig((config as { redaction?: unknown }).redaction);
+  return { contentMode, call: resolveCallPrivacy(contentMode, redaction) };
+}
 
 /**
  * Resolve call-receipt privacy. An operator-selected privacy mode is never
@@ -250,10 +369,18 @@ const ALL_REDACTION_FIELDS: ReadonlyArray<RedactionField> = ["arguments", "resul
  *
  * redacted + enabled:false is rejected rather than guessed: the operator has
  * asked for redaction and simultaneously disabled it.
+ *
+ * Inputs are validated first (resolveReceiptPrivacySettings); invalid values
+ * throw GatewayConfigError.
  */
 export function resolveCallReceiptPrivacy(config: GatewayConfig): CallReceiptPrivacy {
-  const contentMode = config.receipts?.content_mode;
-  const redaction = config.redaction;
+  return resolveReceiptPrivacySettings(config).call;
+}
+
+function resolveCallPrivacy(
+  contentMode: ReceiptContentMode | null,
+  redaction: GatewayConfig["redaction"],
+): CallReceiptPrivacy {
   const selected: ReadonlyArray<RedactionField> =
     redaction?.fields && redaction.fields.length > 0 ? redaction.fields : ALL_REDACTION_FIELDS;
 
@@ -484,8 +611,16 @@ export function loadGatewayConfig(configPath: string): GatewayConfig {
 
   // Receipts
   let receipts: GatewayConfig["receipts"];
-  const rcpRaw = (gwRaw.receipts ?? data.receipts) as Record<string, unknown> | undefined;
-  if (rcpRaw && typeof rcpRaw === "object") {
+  const rcpRawValue: unknown = gwRaw.receipts ?? data.receipts;
+  if (rcpRawValue !== undefined && rcpRawValue !== null && !isMapping(rcpRawValue)) {
+    // receipts carries the requested privacy mode; a non-mapping must not be
+    // silently ignored (that would drop content_mode to raw).
+    throw new GatewayConfigError(
+      `Invalid receipts: ${describeConfigValue(rcpRawValue)}. Expected a mapping`,
+    );
+  }
+  const rcpRaw = rcpRawValue as Record<string, unknown> | undefined;
+  if (rcpRaw) {
     receipts = {
       sign: rcpRaw.sign !== false,
       store_path: rcpRaw.store_path
@@ -494,7 +629,8 @@ export function loadGatewayConfig(configPath: string): GatewayConfig {
     };
     // content_mode is carried verbatim (no String() coercion) so
     // validateGatewayConfig rejects non-string / unknown values. YAML null is
-    // treated as omitted.
+    // treated as omitted HERE (parser normalization boundary); the shared
+    // validator rejects an explicit null from programmatic configs.
     if (rcpRaw.content_mode !== undefined && rcpRaw.content_mode !== null) {
       receipts.content_mode = rcpRaw.content_mode as NonNullable<
         GatewayConfig["receipts"]
@@ -503,26 +639,9 @@ export function loadGatewayConfig(configPath: string): GatewayConfig {
   }
 
   // Redaction
-  let redaction: GatewayConfig["redaction"];
-  const redactionRaw = (gwRaw.redaction ?? data.redaction) as Record<string, unknown> | undefined;
-  if (redactionRaw && typeof redactionRaw === "object") {
-    const mode = (redactionRaw.mode as string | undefined) ?? "hash_only";
-    if (mode !== "hash_only") {
-      throw new GatewayConfigError(
-        `Unsupported redaction.mode '${mode}'. Only 'hash_only' is implemented; 'pattern_redact' is reserved for future use.`,
-      );
-    }
-    const fields = Array.isArray(redactionRaw.fields)
-      ? (redactionRaw.fields.map(String).filter(
-          (f): f is "arguments" | "result_text" => f === "arguments" || f === "result_text",
-        ))
-      : ["arguments" as const, "result_text" as const];
-    redaction = {
-      enabled: Boolean(redactionRaw.enabled),
-      mode: "hash_only",
-      fields: fields.length > 0 ? fields : ["arguments", "result_text"],
-    };
-  }
+  // Validated by the same rules as programmatic configs (no String() /
+  // Boolean() coercion; unknown fields entries are rejected, not dropped).
+  const redaction = parseRedactionConfig(gwRaw.redaction ?? data.redaction);
 
   // Circuit breaker
   let circuitBreaker: GatewayConfig["circuit_breaker"];

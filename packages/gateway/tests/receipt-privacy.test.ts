@@ -19,6 +19,15 @@
  *       - nothing / full      -> raw, unchanged.
  *  4. invocation_anomaly inputs.query duplicated the protected tool name in
  *     cleartext under redacted / hashes_only.
+ *  5. Privacy settings were not validated exactly as requested: the YAML
+ *     loader silently dropped unknown redaction.fields entries and coerced
+ *     redaction.enabled with Boolean() ("no" -> true); programmatic
+ *     SannaGateway configs skipped content_mode / fields validation entirely
+ *     (a string fields value substring-matched; unknown entries yielded a
+ *     "redacted" label with no markers) and sinks were built before the
+ *     privacy check. One shared validator now runs at YAML parse, at
+ *     construction and at the top of start(), before any sink/store or
+ *     downstream is created.
  *
  * Everything runs locally: YAML on a temp dir -> real SannaGateway -> real
  * echo downstream over stdio -> real LocalSQLiteSink -> JSON export ->
@@ -51,7 +60,8 @@ import {
 import type { Receipt, ReceiptSink, SinkResult, KeyObject } from "@sanna-ai/core";
 
 import { SannaGateway } from "../src/gateway.js";
-import { loadGatewayConfig, GatewayConfigError } from "../src/config.js";
+import { loadGatewayConfig, validateGatewayConfig, GatewayConfigError } from "../src/config.js";
+import type { GatewayConfig, DownstreamConfig } from "../src/config.js";
 
 const ECHO_SERVER = resolve(import.meta.dirname, "fixtures/echo-server.ts");
 // tsx's package "." export is its ESM loader (dist/loader.mjs). Passing it to
@@ -111,8 +121,8 @@ interface Setup {
 
 /** Write constitution, signing key and a gateway.yaml. */
 function writeGatewayYaml(opts: {
-  receipts?: Record<string, unknown>;
-  redaction?: Record<string, unknown>;
+  receipts?: unknown;
+  redaction?: unknown;
   authorityBoundaries?: unknown;
 }): Setup {
   writeFileSync(join(tmpDir, "constitution.yaml"), constitutionYaml(opts.authorityBoundaries ?? null));
@@ -123,8 +133,8 @@ function writeGatewayYaml(opts: {
     gateway: {
       constitution: { path: "constitution.yaml", signing_key_path: "private.pem" },
       enforcement: { mode: "enforced", default_policy: "allow" },
-      ...(opts.receipts ? { receipts: opts.receipts } : {}),
-      ...(opts.redaction ? { redaction: opts.redaction } : {}),
+      ...(opts.receipts !== undefined ? { receipts: opts.receipts } : {}),
+      ...(opts.redaction !== undefined ? { redaction: opts.redaction } : {}),
     },
     downstreams: [
       {
@@ -141,7 +151,10 @@ function writeGatewayYaml(opts: {
 }
 
 async function startFromYaml(configPath: string, sink: ReceiptSink): Promise<Client> {
-  const config = loadGatewayConfig(configPath);
+  return startGateway(loadGatewayConfig(configPath), sink);
+}
+
+async function startGateway(config: GatewayConfig, sink: ReceiptSink): Promise<Client> {
   const gw = new SannaGateway(config, sink);
   gateway = gw;
   await gw.start();
@@ -255,6 +268,15 @@ describe("loadGatewayConfig: receipts.content_mode", () => {
   it("leaves content_mode unset when omitted (raw default)", () => {
     const { configPath } = writeGatewayYaml({ receipts: { sign: true } });
     expect(loadGatewayConfig(configPath).receipts?.content_mode).toBeUndefined();
+  });
+
+  it("treats YAML content_mode: null as omitted (normalized at the parser boundary)", () => {
+    const { configPath } = writeGatewayYaml({ receipts: { sign: true, content_mode: null } });
+    const config = loadGatewayConfig(configPath);
+    expect(config.receipts).toBeDefined();
+    expect("content_mode" in (config.receipts as R)).toBe(false);
+    // The normalized config still passes the shared programmatic validator.
+    expect(() => validateGatewayConfig(config)).not.toThrow();
   });
 
   it.each([["redact"], ["REDACTED"], [5], [true], [["redacted"]]])(
@@ -605,5 +627,284 @@ describe("no privacy mode selected", () => {
     else expect("content_mode" in exported).toBe(false);
     expectRehashable(exported, "raw");
     expectTrusted(exported, publicKey, "raw export");
+  }, 30_000);
+});
+
+// ── Exact validation of requested privacy settings (finding 5) ───────
+
+/**
+ * Invalid redaction blocks shared by the YAML and programmatic suites. Every
+ * one of these was previously accepted by at least one entry point (YAML
+ * dropped unknown entries / coerced enabled; programmatic skipped checks).
+ */
+const INVALID_REDACTION: Array<[string, unknown, RegExp]> = [
+  ["fields mixing a valid and an unknown entry", { enabled: true, fields: ["arguments", "argument"] }, /redaction\.fields\[1\]/],
+  ["fields with only an unknown entry", { enabled: true, fields: ["args"] }, /redaction\.fields\[0\]/],
+  ["fields with a wrong-case entry", { enabled: true, fields: ["result_text", "Arguments"] }, /redaction\.fields\[1\]/],
+  ["fields with a padded entry", { enabled: true, fields: ["arguments "] }, /redaction\.fields\[0\]/],
+  ["fields with a number entry", { enabled: true, fields: ["arguments", 1] }, /redaction\.fields\[1\]/],
+  ["fields with a null entry", { enabled: true, fields: [null] }, /redaction\.fields\[0\]/],
+  ["fields with a nested list entry", { enabled: true, fields: [["arguments"]] }, /redaction\.fields\[0\]/],
+  ["fields as a bare string", { enabled: true, fields: "arguments" }, /redaction\.fields/],
+  ["fields as a mapping", { enabled: true, fields: { arguments: true } }, /redaction\.fields/],
+  ["enabled as the string 'true'", { enabled: "true", fields: ["arguments"] }, /redaction\.enabled/],
+  ["enabled as the string 'no'", { enabled: "no" }, /redaction\.enabled/],
+  ["enabled as a number", { enabled: 1 }, /redaction\.enabled/],
+  ["mode as a number", { enabled: true, mode: 5 }, /redaction\.mode/],
+  ["mode reserved for future use", { enabled: true, mode: "pattern_redact" }, /redaction\.mode/],
+  ["block as a boolean", true, /Invalid redaction/],
+  ["block as a list", ["arguments", "result_text"], /Invalid redaction/],
+  ["block as a string", "enabled", /Invalid redaction/],
+];
+
+const INVALID_CONTENT_MODES: unknown[] = ["redact", "REDACTED", "", " redacted", 5, true, ["redacted"], { mode: "redacted" }];
+
+/** Writes constitution + signing key; returns a programmatic (non-YAML) config. */
+function programmaticConfig(
+  extra: Record<string, unknown> = {},
+  downstreams?: DownstreamConfig[],
+): { config: GatewayConfig; dbPath: string; publicKey: KeyObject } {
+  const { dbPath, publicKey } = writeGatewayYaml({});
+  const config = {
+    listen: { transport: "stdio" },
+    constitution: {
+      path: join(tmpDir, "constitution.yaml"),
+      signing_key_path: join(tmpDir, "private.pem"),
+    },
+    enforcement: { mode: "enforced", default_policy: "allow" },
+    downstreams: downstreams ?? [
+      { name: "echo", command: ECHO_COMMAND, args: ECHO_ARGS, policy_overrides: { fail: "deny" } },
+    ],
+    ...extra,
+  } as unknown as GatewayConfig;
+  return { config, dbPath, publicKey };
+}
+
+/** A downstream whose only effect is to create a file when it is spawned. */
+function sentinelDownstream(): { downstream: DownstreamConfig; spawnedFile: string } {
+  const spawnedFile = join(tmpDir, "downstream-spawned.txt");
+  return {
+    spawnedFile,
+    downstream: {
+      name: "sentinel",
+      command: process.execPath,
+      args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(spawnedFile)}, "spawned")`],
+    },
+  };
+}
+
+describe("privacy validation: YAML entry point (loadGatewayConfig)", () => {
+  it.each(INVALID_REDACTION)("rejects redaction %s", (_label, redaction, message) => {
+    const { configPath } = writeGatewayYaml({ redaction });
+    expect(() => loadGatewayConfig(configPath)).toThrow(GatewayConfigError);
+    expect(() => loadGatewayConfig(configPath)).toThrow(message);
+  });
+
+  it("rejects a mixed fields list even when content_mode=redacted would otherwise apply", () => {
+    const { configPath } = writeGatewayYaml({
+      receipts: { content_mode: "redacted" },
+      redaction: { enabled: true, fields: ["arguments", "result"] },
+    });
+    expect(() => loadGatewayConfig(configPath)).toThrow(GatewayConfigError);
+    expect(() => loadGatewayConfig(configPath)).toThrow(/redaction\.fields\[1\]: "result"/);
+  });
+
+  it.each([[["redacted"]], ["redacted"], [true]])("rejects non-mapping receipts %j", (receipts) => {
+    const { configPath } = writeGatewayYaml({ receipts });
+    expect(() => loadGatewayConfig(configPath)).toThrow(GatewayConfigError);
+    expect(() => loadGatewayConfig(configPath)).toThrow(/Invalid receipts/);
+  });
+
+  it("rejects an empty-string content_mode", () => {
+    const { configPath } = writeGatewayYaml({ receipts: { content_mode: "" } });
+    expect(() => loadGatewayConfig(configPath)).toThrow(/receipts\.content_mode/);
+  });
+
+  it.each([
+    ["enabled only", { enabled: true }, { enabled: true, mode: "hash_only", fields: ["arguments", "result_text"] }],
+    ["empty fields list", { enabled: true, fields: [] }, { enabled: true, mode: "hash_only", fields: ["arguments", "result_text"] }],
+    ["null fields / null mode", { enabled: true, mode: null, fields: null }, { enabled: true, mode: "hash_only", fields: ["arguments", "result_text"] }],
+    ["explicit order kept", { enabled: true, mode: "hash_only", fields: ["result_text", "arguments"] }, { enabled: true, mode: "hash_only", fields: ["result_text", "arguments"] }],
+    ["single field", { enabled: true, fields: ["arguments"] }, { enabled: true, mode: "hash_only", fields: ["arguments"] }],
+    ["empty mapping (disabled)", {}, { enabled: false, mode: "hash_only", fields: ["arguments", "result_text"] }],
+    ["enabled: false", { enabled: false }, { enabled: false, mode: "hash_only", fields: ["arguments", "result_text"] }],
+  ] as const)("keeps documented valid/default semantics: %s", (_label, redaction, expected) => {
+    const { configPath } = writeGatewayYaml({ redaction });
+    expect(loadGatewayConfig(configPath).redaction).toEqual(expected);
+  });
+
+  it("treats redaction: null as omitted", () => {
+    const { configPath } = writeGatewayYaml({ redaction: null });
+    expect(loadGatewayConfig(configPath).redaction).toBeUndefined();
+  });
+});
+
+describe("privacy validation: programmatic SannaGateway", () => {
+  it.each(INVALID_REDACTION)("constructor rejects redaction %s", (_label, redaction, message) => {
+    const { config } = programmaticConfig({ redaction });
+    expect(() => new SannaGateway(config)).toThrow(GatewayConfigError);
+    expect(() => new SannaGateway(config)).toThrow(message);
+    // The public validator applies the same rules.
+    expect(() => validateGatewayConfig(config)).toThrow(message);
+  });
+
+  it.each([
+    ["fields with an undefined entry", { enabled: true, fields: [undefined] }, /redaction\.fields\[0\]/],
+    ["fields with a sparse hole", { enabled: true, fields: [, "arguments"] }, /redaction\.fields\[0\]/],
+    ["fields as a Set", { enabled: true, fields: new Set(["arguments"]) }, /redaction\.fields/],
+    ["fields as a substring-matching string", { enabled: true, fields: "arguments_and_result_text" }, /redaction\.fields/],
+    ["enabled as a boxed Boolean", { enabled: new Boolean(true) }, /redaction\.enabled/],
+  ] as const)("constructor rejects JS-only redaction value: %s", (_label, redaction, message) => {
+    const { config } = programmaticConfig({ redaction });
+    expect(() => new SannaGateway(config)).toThrow(GatewayConfigError);
+    expect(() => new SannaGateway(config)).toThrow(message);
+  });
+
+  // Wrapped in 1-tuples so it.each does not spread array-valued cases.
+  it.each([...INVALID_CONTENT_MODES, 5n].map((v) => [v]))("constructor rejects receipts.content_mode %s", (contentMode) => {
+    const { config } = programmaticConfig({ receipts: { sign: true, content_mode: contentMode } });
+    expect(() => new SannaGateway(config)).toThrow(GatewayConfigError);
+    expect(() => new SannaGateway(config)).toThrow(/receipts\.content_mode/);
+  });
+
+  it("explicit receipts.content_mode: null is rejected (only undefined means omitted) with no side effects", () => {
+    const { downstream, spawnedFile } = sentinelDownstream();
+    const storePath = join(tmpDir, "legacy-store.db");
+    const { config } = programmaticConfig(
+      { receipts: { sign: true, store_path: storePath, content_mode: null } },
+      [downstream],
+    );
+    expect(() => validateGatewayConfig(config)).toThrow(GatewayConfigError);
+    expect(() => validateGatewayConfig(config)).toThrow(/receipts\.content_mode: null/);
+    expect(() => new SannaGateway(config)).toThrow(/receipts\.content_mode: null/);
+    expect(existsSync(storePath)).toBe(false);
+    expect(existsSync(spawnedFile)).toBe(false);
+  });
+
+  it("constructor rejects a non-mapping receipts block", () => {
+    const { config } = programmaticConfig({ receipts: ["redacted"] });
+    expect(() => new SannaGateway(config)).toThrow(/Invalid receipts/);
+  });
+
+  it("constructor rejection has no side effects (no store file, no downstream spawn)", () => {
+    const { downstream, spawnedFile } = sentinelDownstream();
+    const storePath = join(tmpDir, "legacy-store.db");
+    const { config } = programmaticConfig(
+      {
+        receipts: { sign: true, store_path: storePath },
+        redaction: { enabled: true, fields: ["arguments", "bogus"] },
+      },
+      [downstream],
+    );
+    expect(() => new SannaGateway(config)).toThrow(GatewayConfigError);
+    expect(existsSync(storePath)).toBe(false);
+    expect(existsSync(spawnedFile)).toBe(false);
+  });
+
+  it.each([
+    ["redaction.fields gains an unknown entry", (c: R) => { (c.redaction as R).fields = ["arguments", "bogus"]; }, /redaction\.fields\[1\]/],
+    ["redaction.enabled becomes a string", (c: R) => { (c.redaction as R).enabled = "false"; }, /redaction\.enabled/],
+    ["content_mode becomes unknown", (c: R) => { (c.receipts as R).content_mode = "redact"; }, /receipts\.content_mode/],
+    ["content_mode becomes null", (c: R) => { (c.receipts as R).content_mode = null; }, /receipts\.content_mode: null/],
+  ] as const)(
+    "start() re-validates a config mutated after construction (%s) before any sink or downstream",
+    async (_label, mutate, message) => {
+      const { downstream, spawnedFile } = sentinelDownstream();
+      const storePath = join(tmpDir, "legacy-store.db");
+      const { config } = programmaticConfig(
+        {
+          receipts: { sign: true, store_path: storePath, content_mode: "redacted" },
+          redaction: { enabled: true, fields: ["arguments"] },
+        },
+        [downstream],
+      );
+      const gw = new SannaGateway(config);
+      mutate(config as unknown as R);
+      await expect(gw.start()).rejects.toThrow(GatewayConfigError);
+      await expect(gw.start()).rejects.toThrow(message);
+      expect(existsSync(storePath)).toBe(false);
+      expect(existsSync(spawnedFile)).toBe(false);
+      expect(gw.getTools()).toEqual([]);
+    },
+  );
+
+  it("control: the same valid config does build the store and spawn the downstream", async () => {
+    const { downstream, spawnedFile } = sentinelDownstream();
+    const storePath = join(tmpDir, "legacy-store.db");
+    const { config } = programmaticConfig(
+      {
+        receipts: { sign: true, store_path: storePath, content_mode: "redacted" },
+        redaction: { enabled: true, fields: ["arguments"] },
+      },
+      [downstream],
+    );
+    const gw = new SannaGateway(config);
+    gateway = gw;
+    await gw.start();
+    expect(existsSync(storePath)).toBe(true);
+    expect(existsSync(spawnedFile)).toBe(true);
+  }, 30_000);
+
+  it("exact selective request (content_mode=redacted, fields=[arguments]): real recorded call marks only inputs.args; trusted", async () => {
+    const { config, dbPath, publicKey } = programmaticConfig({
+      receipts: { sign: true, content_mode: "redacted" },
+      redaction: { enabled: true, mode: "hash_only", fields: ["arguments"] },
+    });
+    const sink = new LocalSQLiteSink(dbPath);
+    const client = await startGateway(config, sink);
+
+    const response = await client.callTool({ name: "echo_echo", arguments: { text: SAMPLE_TEXT } });
+    const returned = downstreamContent(response);
+    expect(returned).toEqual([{ type: "text", text: SAMPLE_TEXT }]);
+
+    const [call] = callReceipts(persisted(sink));
+    expect((call.inputs as R).args).toEqual(marker({ text: SAMPLE_TEXT }));
+    expect(exportReceipt(call.inputs)).not.toContain(SAMPLE_TEXT);
+    expect((call.outputs as R).content).toEqual(returned);
+    expect(call.content_mode).toBe("redacted");
+    expect(call.content_mode_source).toBe("local_config");
+    expect(call.redacted_fields).toEqual(["inputs.args"]);
+    expectRehashable(call, "programmatic selective");
+    expectTrustedBoth(call, publicKey, "programmatic selective");
+  }, 30_000);
+
+  it("plain-JS caller defaults (content_mode omitted, redaction { enabled: true } only): both fields marked; nothing persisted in cleartext", async () => {
+    const { config, dbPath, publicKey } = programmaticConfig({
+      receipts: { sign: true },
+      redaction: { enabled: true },
+    });
+    const sink = new LocalSQLiteSink(dbPath);
+    const client = await startGateway(config, sink);
+
+    const response = await client.callTool({ name: "echo_echo", arguments: { text: SAMPLE_TEXT } });
+    const returned = downstreamContent(response);
+    expect(returned).toEqual([{ type: "text", text: SAMPLE_TEXT }]);
+
+    const all = persisted(sink);
+    expectNoSample(all, dbPath);
+    const [call] = callReceipts(all);
+    expect((call.inputs as R).args).toEqual(marker({ text: SAMPLE_TEXT }));
+    expect((call.outputs as R).content).toEqual(marker(returned));
+    expect(call.content_mode).toBe("redacted");
+    expect(call.redacted_fields).toEqual(["inputs.args", "outputs.content"]);
+    expectRehashable(call, "programmatic defaults");
+    expectTrustedBoth(call, publicKey, "programmatic defaults");
+  }, 30_000);
+
+  it("plain-JS caller with no privacy settings (receipts/redaction null): raw semantics preserved", async () => {
+    const { config, publicKey } = programmaticConfig({ receipts: null, redaction: null });
+    const sink = new LiveRefSink();
+    const client = await startGateway(config, sink);
+
+    const response = await client.callTool({ name: "echo_echo", arguments: { text: SAMPLE_TEXT } });
+    const returned = downstreamContent(response);
+
+    const [call] = callReceipts(sink.receipts as unknown as R[]);
+    const exported = JSON.parse(exportReceipt(call)) as R;
+    expect((exported.inputs as R).args).toEqual({ text: SAMPLE_TEXT });
+    expect((exported.outputs as R).content).toEqual(returned);
+    expect("redacted_fields" in exported).toBe(false);
+    expect("content_mode" in exported).toBe(false);
+    expectTrusted(exported, publicKey, "programmatic raw");
   }, 30_000);
 });

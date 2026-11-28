@@ -37,7 +37,7 @@ import type {
 } from "@sanna-ai/core";
 
 import type { GatewayConfig, DownstreamConfig, CallReceiptPrivacy } from "./config.js";
-import { resolveToolPolicy, resolveCallReceiptPrivacy } from "./config.js";
+import { resolveToolPolicy, resolveReceiptPrivacySettings } from "./config.js";
 import { DownstreamConnection } from "./downstream.js";
 import type { ToolInfo, ToolCallResult } from "./downstream.js";
 import { EscalationStore } from "./escalation.js";
@@ -141,6 +141,10 @@ export class SannaGateway {
   }> = [];
 
   constructor(config: GatewayConfig, receiptSink?: ReceiptSink) {
+    // Fail closed on invalid receipt privacy settings before anything else is
+    // built (programmatic configs bypass loadGatewayConfig). Re-checked at the
+    // top of start() in case the caller mutated the config in between.
+    resolveReceiptPrivacySettings(config);
     this._config = config;
     this._receiptSink = receiptSink ?? null;
     this._server = new Server(
@@ -153,6 +157,15 @@ export class SannaGateway {
    * Initialize all components and start the MCP server.
    */
   async start(): Promise<void> {
+    // 0. Receipt privacy (receipts.content_mode + redaction.*): validated
+    // exactly as requested and resolved BEFORE any sink/store is constructed
+    // or any downstream is connected. Throws GatewayConfigError on unknown or
+    // non-string modes/fields, non-boolean redaction.enabled, or a
+    // contradictory content_mode / redaction combination.
+    const privacy = resolveReceiptPrivacySettings(this._config);
+    this._contentMode = privacy.contentMode;
+    this._callPrivacy = privacy.call;
+
     // 1. Load constitution
     this._constitution = loadConstitution(this._config.constitution.path);
 
@@ -201,10 +214,7 @@ export class SannaGateway {
       );
     }
 
-    // 3b. Content mode
-    if (this._config.receipts?.content_mode) {
-      this._contentMode = this._config.receipts.content_mode;
-    }
+    // 3b. Content mode: resolved and validated in step 0.
 
     // 3c. Session workflow ID
     this._workflowId = `gw-${crypto.randomUUID()}`;
@@ -219,10 +229,7 @@ export class SannaGateway {
       });
     }
 
-    // 5. Call-receipt privacy precedence (receipts.content_mode + redaction.*). Also enforced for programmatic
-    // configs that bypass loadGatewayConfig; throws GatewayConfigError on a
-    // contradictory content_mode / redaction combination.
-    this._callPrivacy = resolveCallReceiptPrivacy(this._config);
+    // 5. Call-receipt privacy: resolved and validated in step 0.
 
     // 6. Connect to downstreams
     for (const dsConfig of this._config.downstreams) {
