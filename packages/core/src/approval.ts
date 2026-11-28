@@ -31,6 +31,7 @@ import {
 } from "./constitution.js";
 import { readFileSync } from "node:fs";
 import { safeWriteJson } from "./safe-io.js";
+import { verifyReceipt } from "./verifier.js";
 import type {
   ApprovalRequest,
   ApprovalSignature,
@@ -691,6 +692,298 @@ export function inspectApprovalSidecar(raw: unknown): ApprovalSidecarDiagnostics
     };
   }
   return base;
+}
+
+// ── Receipt → revision → approval linkage ───────────────────────────
+//
+// A receipt can only be tied to an approved revision through fields the
+// receipt itself authenticates. The narrow policy_hash does not identify an
+// exact author-signed revision, and constitution_ref.constitution_approval is
+// excluded from the fingerprint (spec §2.6) and limited by the pinned schema
+// to records that are not revision-bound envelopes. The protocol-compatible
+// reference is the constitution author-signature block that spec §2.6 and the
+// pinned receipt schema already define on constitution_ref (signature,
+// key_id, signed_by, signed_at, scheme, signature_verified). Every one of
+// those fields is covered by both the fingerprint and the receipt signature.
+
+const CONSTITUTION_SIG_SCHEMES = new Set(["constitution_sig_v1", "constitution_sig_v2"]);
+
+function normalizeSignatureValue(v: string): string {
+  return v.replace(/[\t\n\r ]/g, "");
+}
+
+/**
+ * Build a receipt constitution_ref for a loaded constitution, including the
+ * schema-defined reference to its exact author signature.
+ *
+ * signature_verified is true only when trustedAuthorKey is supplied and the
+ * author signature verifies under it; null when no key was supplied (not
+ * attempted); "no_signature" for an unsigned constitution. Fields outside
+ * the pinned schema are never emitted.
+ */
+export function buildReceiptConstitutionRef(
+  constitution: Constitution,
+  trustedAuthorKey?: KeyObject | null,
+): Record<string, unknown> {
+  const ref: Record<string, unknown> = {
+    document_id: `${constitution.identity.agent_name}/${constitution.schema_version}`,
+    policy_hash: constitution.policy_hash ?? "",
+  };
+  const sig = constitution.provenance?.signature;
+  if (!sig || typeof sig.value !== "string" || sig.value === "") {
+    ref.signature_verified = "no_signature";
+    return ref;
+  }
+  let verified: boolean | null = null;
+  if (trustedAuthorKey) {
+    try {
+      verified = verifyConstitutionSignature(constitution, trustedAuthorKey);
+    } catch {
+      verified = false;
+    }
+  }
+  ref.signature = sig.value;
+  ref.key_id = typeof sig.key_id === "string" && KEY_ID_RE.test(sig.key_id) ? sig.key_id : null;
+  ref.signed_by = typeof sig.signed_by === "string" ? sig.signed_by : null;
+  ref.signed_at = typeof sig.signed_at === "string" ? sig.signed_at : null;
+  ref.scheme = CONSTITUTION_SIG_SCHEMES.has(sig.scheme) ? sig.scheme : null;
+  ref.signature_verified = verified;
+  return ref;
+}
+
+/**
+ * Outcome of linking a receipt to the current author-signed revision.
+ *
+ *  - verified: the receipt signature verifies under the trusted receipt key
+ *    and its authenticated constitution_ref names exactly the current
+ *    revision (v2 scheme, trusted author key id, signature value,
+ *    policy_hash) with signature_verified=true.
+ *  - missing_reference: the receipt carries no author-signature reference
+ *    (e.g. a historical receipt that records only document_id/policy_hash).
+ *    It remains inspectable, but cannot be linked to any approved revision.
+ *  - unauthenticated_reference: a reference is present but the receipt was
+ *    not verified under a trusted receipt key, so it is only a claim.
+ *  - mismatched: the authenticated reference names a different revision
+ *    (superseded, other author, v1 scheme, unsigned or unverified at
+ *    generation time).
+ *  - not_evaluated: the current revision could not be established (the
+ *    constitution's author signature does not verify as a v2 revision under
+ *    the trusted author key).
+ */
+export type ReceiptRevisionLinkageVerdict =
+  | "verified"
+  | "missing_reference"
+  | "unauthenticated_reference"
+  | "mismatched"
+  | "not_evaluated";
+
+export interface ReceiptConstitutionReference {
+  policy_hash: unknown;
+  key_id: unknown;
+  scheme: unknown;
+  signature_present: boolean;
+  signature_verified: unknown;
+}
+
+export interface ReceiptRevisionLinkage {
+  verdict: ReceiptRevisionLinkageVerdict;
+  /** True only when verdict === "verified". */
+  linked: boolean;
+  /** Receipt signature (and integrity) verified under the trusted receipt key. */
+  receipt_signature_verified: boolean;
+  receipt_key_id: string | null;
+  /** Reference as read from the receipt; authenticated only if receipt_signature_verified. */
+  reference: ReceiptConstitutionReference | null;
+  /** Diagnostics: whether the (possibly unauthenticated) reference names the current revision. */
+  reference_matches_current: boolean;
+  current_revision: ConstitutionRevision | null;
+  errors: string[];
+  warnings: string[];
+}
+
+/**
+ * Determine whether a receipt is tied to the current author-signed revision
+ * of a constitution. Every input is checked independently: the receipt
+ * under trustedReceiptKey, the constitution author under trustedAuthorKey.
+ * Nothing the receipt or constitution declares about its own keys is
+ * trusted. Combine with verifyConstitutionApproval (which binds the sidecar
+ * to the same current revision) via approvalChainVerdict.
+ */
+export function verifyReceiptRevisionLinkage(
+  receipt: unknown,
+  constitution: Constitution,
+  trustedAuthorKey: KeyObject,
+  trustedReceiptKey?: KeyObject | null,
+): ReceiptRevisionLinkage {
+  const out: ReceiptRevisionLinkage = {
+    verdict: "not_evaluated",
+    linked: false,
+    receipt_signature_verified: false,
+    receipt_key_id: trustedReceiptKey ? getKeyId(trustedReceiptKey) : null,
+    reference: null,
+    reference_matches_current: false,
+    current_revision: null,
+    errors: [],
+    warnings: [],
+  };
+  const finish = (verdict: ReceiptRevisionLinkageVerdict, msg?: string): ReceiptRevisionLinkage => {
+    out.verdict = verdict;
+    out.linked = verdict === "verified";
+    if (msg) out.errors.push(msg);
+    return out;
+  };
+
+  if (!isPlainObject(receipt)) return finish("missing_reference", "Receipt is not a JSON object");
+
+  // 1. Receipt authenticity under the trusted receipt key.
+  if (trustedReceiptKey) {
+    if (!isPlainObject(receipt.receipt_signature)) {
+      out.warnings.push("Receipt is unsigned; its constitution reference is unauthenticated");
+    } else {
+      const v = verifyReceipt(receipt, trustedReceiptKey);
+      out.receipt_signature_verified = v.valid && v.checks_performed.includes("signature");
+      if (!out.receipt_signature_verified) {
+        out.warnings.push(
+          "Receipt did not verify under the trusted receipt key; its constitution reference is unauthenticated",
+        );
+      }
+    }
+  } else {
+    out.warnings.push("No trusted receipt key supplied; the receipt's constitution reference is unauthenticated");
+  }
+
+  // 2. Current revision, established independently from the trusted author key.
+  try {
+    out.current_revision = computeConstitutionRevision(constitution, trustedAuthorKey);
+  } catch (e) {
+    return finish("not_evaluated", `Current revision could not be established: ${(e as Error).message}`);
+  }
+  const current = out.current_revision;
+  const currentSig = normalizeSignatureValue(constitution.provenance.signature?.value ?? "");
+
+  // 3. Reference carried by the receipt.
+  const ref = receipt.constitution_ref;
+  if (!isPlainObject(ref)) {
+    return finish(
+      "missing_reference",
+      "Receipt has no constitution_ref; it cannot be linked to an approved revision",
+    );
+  }
+  const hasRef =
+    (ref.signature !== undefined && ref.signature !== null) ||
+    (ref.key_id !== undefined && ref.key_id !== null) ||
+    (ref.scheme !== undefined && ref.scheme !== null) ||
+    (ref.signature_verified !== undefined && ref.signature_verified !== null);
+  out.reference = {
+    policy_hash: ref.policy_hash ?? null,
+    key_id: ref.key_id ?? null,
+    scheme: ref.scheme ?? null,
+    signature_present: typeof ref.signature === "string" && ref.signature !== "",
+    signature_verified: ref.signature_verified ?? null,
+  };
+  if (!hasRef) {
+    return finish(
+      "missing_reference",
+      "Receipt constitution_ref records only document_id/policy_hash, which does not identify an exact " +
+        "author-signed revision. Historical linkage to an approved revision cannot be established.",
+    );
+  }
+
+  const mismatches: string[] = [];
+  if (typeof ref.signature !== "string" || normalizeSignatureValue(ref.signature) !== currentSig) {
+    mismatches.push("constitution_ref.signature does not match the current revision's author signature");
+  }
+  if (ref.key_id !== current.author_key_id) {
+    mismatches.push("constitution_ref.key_id does not match the trusted author key");
+  }
+  if (ref.scheme !== current.signature_scheme) {
+    mismatches.push(`constitution_ref.scheme is not ${current.signature_scheme}`);
+  }
+  if (ref.policy_hash !== current.policy_hash) {
+    mismatches.push("constitution_ref.policy_hash does not match the current revision");
+  }
+  if (ref.signature_verified !== true) {
+    mismatches.push("constitution_ref.signature_verified is not true (author not verified at generation time)");
+  }
+  out.reference_matches_current = mismatches.length === 0;
+
+  // Never claim linkage from an unauthenticated reference.
+  if (!out.receipt_signature_verified) {
+    return finish(
+      "unauthenticated_reference",
+      "Receipt constitution reference is not authenticated by a trusted receipt key; " +
+        "exact revision linkage cannot be claimed",
+    );
+  }
+  if (mismatches.length > 0) {
+    out.errors.push(...mismatches);
+    return finish(
+      "mismatched",
+      "Receipt is bound to a different constitution revision than the current approved one",
+    );
+  }
+  return finish("verified");
+}
+
+/**
+ * Combined, machine-readable verdict for an approval check that may or may
+ * not involve a receipt.
+ *
+ *  - approval_only: approval authenticated for the current revision; no
+ *    receipt was evaluated, so nothing is claimed about any receipt.
+ *  - verified_chain: approval authenticated AND receipt linkage verified.
+ *  - missing_linkage / unauthenticated_linkage / mismatched_linkage:
+ *    approval authenticated, but the receipt is not linked to it.
+ *  - approval_not_accepted: the approval itself did not verify.
+ *  - unsupported_approval_claim: the only approval offered was an envelope
+ *    embedded in the receipt, which the pinned schema does not support.
+ */
+export type ApprovalChainVerdict =
+  | "approval_only"
+  | "verified_chain"
+  | "missing_linkage"
+  | "unauthenticated_linkage"
+  | "mismatched_linkage"
+  | "approval_not_accepted"
+  | "unsupported_approval_claim";
+
+export function approvalChainVerdict(
+  approvalAccepted: boolean,
+  linkage: ReceiptRevisionLinkage | null,
+): ApprovalChainVerdict {
+  if (!approvalAccepted) return "approval_not_accepted";
+  if (!linkage) return "approval_only";
+  switch (linkage.verdict) {
+    case "verified":
+      return "verified_chain";
+    case "missing_reference":
+      return "missing_linkage";
+    case "unauthenticated_reference":
+      return "unauthenticated_linkage";
+    case "mismatched":
+      return "mismatched_linkage";
+    default:
+      return "approval_not_accepted";
+  }
+}
+
+/**
+ * Classify constitution_ref.constitution_approval on a receipt. Only
+ * "envelope" (a revision-bound sidecar pasted into the receipt) is
+ * unsupported: the pinned schema does not admit it and the fingerprint
+ * excludes the field.
+ */
+export function classifyEmbeddedApprovalClaim(
+  receipt: unknown,
+): "none" | "envelope" | "legacy" | "record" {
+  if (!isPlainObject(receipt)) return "none";
+  const ref = receipt.constitution_ref;
+  if (!isPlainObject(ref)) return "none";
+  const claim = ref.constitution_approval;
+  if (claim === undefined || claim === null) return "none";
+  if (isConstitutionApprovalEnvelope(claim)) return "envelope";
+  if (isLegacyApprovalRecord(claim)) return "legacy";
+  return "record";
 }
 
 // ── Legacy approval request creation (diagnostics only) ─────────────

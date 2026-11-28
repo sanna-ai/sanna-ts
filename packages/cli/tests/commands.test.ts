@@ -31,8 +31,11 @@ import {
   createConstitutionApproval,
   addConstitutionApproval,
   verifyConstitutionApproval,
+  buildReceiptConstitutionRef,
+  getKeyId,
   APPROVAL_ENVELOPE_FORMAT,
 } from "@sanna-ai/core";
+import type { KeyObject } from "node:crypto";
 import type { Constitution, CheckResult } from "@sanna-ai/core";
 import { POLICY_PRESERVATION_YAML, policySemantics } from "../../core/tests/fixtures/policy-semantics.js";
 
@@ -766,17 +769,26 @@ describe("CLI Commands (unit tests via imports)", () => {
       return { author, a, b, constPath, approvalFile };
     }
 
-    function writeReceiptFor(constPath: string): string {
+    /**
+     * Without trustedAuthorKey: a historical receipt whose constitution_ref
+     * carries only document_id/policy_hash. With it: the producer's
+     * constitution_ref (buildReceiptConstitutionRef, as the MCP server emits),
+     * including the author-signature reference to the exact revision.
+     */
+    function writeReceiptFor(constPath: string, trustedAuthorKey?: KeyObject): string {
+      const constitution_ref = trustedAuthorKey
+        ? buildReceiptConstitutionRef(loadConstitution(constPath), trustedAuthorKey)
+        : {
+            document_id: "cli-test-agent/1.0",
+            policy_hash: loadConstitution(constPath).policy_hash,
+            version: "1.0",
+          };
       const receipt = generateReceipt({
         correlation_id: "approval-verify",
         inputs: { q: "test" },
         outputs: { r: "result" },
         checks: [{ check_id: "C1", passed: true, severity: "info", evidence: null }],
-        constitution_ref: {
-          document_id: "cli-test-agent/1.0",
-          policy_hash: loadConstitution(constPath).policy_hash,
-          version: "1.0",
-        },
+        constitution_ref,
       });
       // Receipt signed by a separate receipt key; its public key sits next to it.
       const receiptKey = generateKeypair();
@@ -885,7 +897,7 @@ describe("CLI Commands (unit tests via imports)", () => {
       expect(env.status).toBe("pending");
       expect(env.approvals.length).toBe(1);
 
-      const receiptPath = writeReceiptFor(constPath);
+      const receiptPath = writeReceiptFor(constPath, author.kp.publicKey);
       const pendingVerify = await verifyJson(receiptPath, {
         constitution: constPath,
         constitutionPublicKey: author.pubPath,
@@ -915,7 +927,20 @@ describe("CLI Commands (unit tests via imports)", () => {
       });
       expect(ok.result.approval_valid).toBe(true);
       expect(ok.result.constitution_valid).toBe(true);
+      expect((ok.result.approval_chain as any).verdict).toBe("verified_chain");
       expect(ok.exitCode).toBe(0);
+
+      // A historical receipt with only policy_hash is never reported as part
+      // of the approved chain, even though the approval itself is authentic.
+      const historical = await verifyJson(writeReceiptFor(constPath), {
+        constitution: constPath,
+        constitutionPublicKey: author.pubPath,
+        approverPublicKey: trusted,
+        approvalFile,
+      });
+      expect(historical.result.approval_valid).toBe(true);
+      expect((historical.result.approval_chain as any).verdict).toBe("missing_linkage");
+      expect(historical.exitCode).toBe(1);
     });
 
     it("refuses a duplicate approval from the same key without rewriting", async () => {
@@ -1120,6 +1145,181 @@ describe("CLI Commands (unit tests via imports)", () => {
       });
       expect(v.result.approval_valid).toBe(false);
       expect(v.exitCode).toBe(1);
+    });
+
+    describe("receipt → exact revision → approval chain", () => {
+      async function approvedFixture(name: string) {
+        const { runApprove } = await import("../src/commands/approve.js");
+        const fx = signedFixture(name);
+        const r = await captured(() => runApprove(fx.constPath, {
+          privateKey: fx.a.keyPath,
+          authorPublicKey: fx.author.pubPath,
+          approverPublicKey: [fx.a.pubPath],
+          approvalFile: fx.approvalFile,
+        }));
+        expect(r.exitCode).toBe(0);
+        const chainOpts = {
+          constitution: fx.constPath,
+          constitutionPublicKey: fx.author.pubPath,
+          approverPublicKey: [fx.a.pubPath],
+          approvalFile: fx.approvalFile,
+        };
+        return { ...fx, chainOpts };
+      }
+
+      it("verified chain: authenticated receipt names the exact approved revision", async () => {
+        const fx = await approvedFixture("chain-ok");
+        const v = await verifyJson(writeReceiptFor(fx.constPath, fx.author.kp.publicKey), fx.chainOpts);
+        expect(v.exitCode).toBe(0);
+        expect(v.result.valid).toBe(true);
+        expect(v.result.receipt_valid).toBe(true);
+        expect(v.result.approval_valid).toBe(true);
+        const chain = v.result.approval_chain as any;
+        expect(chain.verdict).toBe("verified_chain");
+        expect(chain.approval_state).toBe("approved");
+        expect(chain.linkage.verdict).toBe("verified");
+        expect(chain.linkage.linked).toBe(true);
+        expect(chain.linkage.receipt_signature_verified).toBe(true);
+        expect(chain.linkage.reference.key_id).toBe(getKeyId(fx.author.kp.publicKey));
+        expect(chain.linkage.reference.scheme).toBe("constitution_sig_v2");
+        expect(chain.linkage.current_revision.revision_digest).toBe(
+          JSON.parse(readFileSync(fx.approvalFile, "utf-8")).terms.revision.revision_digest,
+        );
+      });
+
+      it("historical receipt without a revision reference: inspectable, approval authentic, chain missing", async () => {
+        const fx = await approvedFixture("chain-historical");
+        const receiptPath = writeReceiptFor(fx.constPath);
+        const v = await verifyJson(receiptPath, fx.chainOpts);
+        expect(v.result.receipt_valid).toBe(true);
+        expect(v.result.approval_valid).toBe(true);
+        const chain = v.result.approval_chain as any;
+        expect(chain.verdict).toBe("missing_linkage");
+        expect(chain.linkage.verdict).toBe("missing_reference");
+        expect(chain.linkage.linked).toBe(false);
+        expect(v.result.valid).toBe(false);
+        expect(v.exitCode).toBe(1);
+        expect(JSON.stringify(v.result.errors)).toMatch(/missing_linkage/);
+
+        // Backward inspection: the summary names the verdict instead of failing opaquely.
+        const { runVerify } = await import("../src/commands/verify.js");
+        const summary = await captured(() => runVerify(receiptPath, {
+          ...fx.chainOpts, publicKey: `${receiptPath}.pub`,
+        }));
+        expect(summary.exitCode).toBe(1);
+        expect(summary.out).toContain("Approval:     VALID");
+        expect(summary.out).toContain("Approval chain: missing_linkage (receipt linkage: missing_reference)");
+
+        // Receipt-only verification of the same historical receipt is unaffected.
+        const plain = await verifyJson(receiptPath, {});
+        expect(plain.exitCode).toBe(0);
+        expect(plain.result.valid).toBe(true);
+        expect(plain.result.approval_chain).toBeNull();
+      });
+
+      it("never claims linkage without the trusted receipt key", async () => {
+        const fx = await approvedFixture("chain-nokey");
+        const receiptPath = writeReceiptFor(fx.constPath, fx.author.kp.publicKey);
+
+        const noKey = await verifyJson(receiptPath, { ...fx.chainOpts, publicKey: undefined });
+        expect(noKey.result.approval_valid).toBe(true);
+        expect((noKey.result.approval_chain as any).verdict).toBe("unauthenticated_linkage");
+        expect((noKey.result.approval_chain as any).linkage.reference_matches_current).toBe(true);
+        expect(noKey.exitCode).toBe(1);
+
+        const other = keyFiles("chain-other-receipt-key");
+        const wrongKey = await verifyJson(receiptPath, { ...fx.chainOpts, publicKey: other.pubPath });
+        expect(wrongKey.result.receipt_valid).toBe(false);
+        expect((wrongKey.result.approval_chain as any).verdict).toBe("unauthenticated_linkage");
+        expect(wrongKey.exitCode).toBe(1);
+      });
+
+      it("copying the author signature into a signed historical receipt does not create linkage", async () => {
+        const fx = await approvedFixture("chain-forged");
+        const receiptPath = writeReceiptFor(fx.constPath);
+        const receipt = JSON.parse(readFileSync(receiptPath, "utf-8"));
+        Object.assign(
+          receipt.constitution_ref,
+          buildReceiptConstitutionRef(loadConstitution(fx.constPath), fx.author.kp.publicKey),
+        );
+        writeFileSync(receiptPath, JSON.stringify(receipt, null, 2));
+
+        const v = await verifyJson(receiptPath, fx.chainOpts);
+        expect(v.result.receipt_valid).toBe(false);
+        expect((v.result.approval_chain as any).verdict).toBe("unauthenticated_linkage");
+        expect(v.exitCode).toBe(1);
+      });
+
+      it("receipt bound to a superseded revision is mismatched against the fresh approval", async () => {
+        const { runApprove } = await import("../src/commands/approve.js");
+        const fx = await approvedFixture("chain-superseded");
+        const oldReceipt = writeReceiptFor(fx.constPath, fx.author.kp.publicKey);
+
+        // Ordinary author-signed update, then a fresh approval for the new revision.
+        const updated = loadConstitution(fx.constPath);
+        updated.boundaries.push({ id: "B002", description: "New rule", category: "scope", severity: "low" });
+        saveConstitution(signConstitution(updated, fx.author.kp.privateKey, "test@sanna.dev"), fx.constPath);
+        const freshFile = join(tmpDir, "chain-superseded-fresh.approval.json");
+        expect((await captured(() => runApprove(fx.constPath, {
+          privateKey: fx.a.keyPath,
+          authorPublicKey: fx.author.pubPath,
+          approverPublicKey: [fx.a.pubPath],
+          approvalFile: freshFile,
+        }))).exitCode).toBe(0);
+
+        const mismatched = await verifyJson(oldReceipt, { ...fx.chainOpts, approvalFile: freshFile });
+        expect(mismatched.result.receipt_valid).toBe(true);
+        expect(mismatched.result.approval_valid).toBe(true);
+        const chain = mismatched.result.approval_chain as any;
+        expect(chain.verdict).toBe("mismatched_linkage");
+        expect(chain.linkage.verdict).toBe("mismatched");
+        expect(chain.linkage.receipt_signature_verified).toBe(true);
+        expect(JSON.stringify(chain.linkage.errors)).toMatch(/signature does not match/);
+        expect(mismatched.exitCode).toBe(1);
+
+        // The old sidecar is stale against the current document and refused outright.
+        const stale = await verifyJson(oldReceipt, fx.chainOpts);
+        expect(stale.result.approval_valid).toBe(false);
+        expect((stale.result.approval_chain as any).verdict).toBe("approval_not_accepted");
+        expect((stale.result.approval_chain as any).approval_state).toBe("stale");
+        expect(stale.exitCode).toBe(1);
+
+        // A receipt produced under the new revision links to the fresh approval.
+        const fresh = await verifyJson(
+          writeReceiptFor(fx.constPath, fx.author.kp.publicKey),
+          { ...fx.chainOpts, approvalFile: freshFile },
+        );
+        expect((fresh.result.approval_chain as any).verdict).toBe("verified_chain");
+        expect(fresh.exitCode).toBe(0);
+      });
+
+      it("rejects an approval envelope embedded in the receipt cleanly", async () => {
+        const fx = await approvedFixture("chain-embedded");
+        const receiptPath = writeReceiptFor(fx.constPath, fx.author.kp.publicKey);
+        const receipt = JSON.parse(readFileSync(receiptPath, "utf-8"));
+        receipt.constitution_ref.constitution_approval = JSON.parse(readFileSync(fx.approvalFile, "utf-8"));
+        delete receipt.receipt_signature;
+        const receiptKey = generateKeypair();
+        signReceipt(receipt, receiptKey.privateKey, "test");
+        writeFileSync(receiptPath, JSON.stringify(receipt, null, 2));
+        writeFileSync(`${receiptPath}.pub`, exportPublicKeyPem(receiptKey.publicKey));
+
+        const embeddedOnly = await verifyJson(receiptPath, {
+          constitution: fx.constPath,
+          constitutionPublicKey: fx.author.pubPath,
+          approverPublicKey: [fx.a.pubPath],
+        });
+        expect(embeddedOnly.result.approval_valid).toBe(false);
+        expect((embeddedOnly.result.approval_chain as any).verdict).toBe("unsupported_approval_claim");
+        expect(JSON.stringify(embeddedOnly.result.errors)).toMatch(/not supported by the pinned receipt schema/);
+        expect(embeddedOnly.exitCode).toBe(1);
+
+        // With the real sidecar supplied, the embedded claim is ignored, not trusted.
+        const withSidecar = await verifyJson(receiptPath, fx.chainOpts);
+        expect(JSON.stringify(withSidecar.result.warnings)).toMatch(/Ignoring approval envelope embedded/);
+        expect((withSidecar.result.approval_chain as any).verdict).toBe("verified_chain");
+        expect(withSidecar.exitCode).toBe(0);
+      });
     });
 
     it("verify refuses sidecar acceptance without a trusted author key", async () => {

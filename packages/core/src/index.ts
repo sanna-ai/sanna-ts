@@ -165,6 +165,10 @@ export {
   verifyConstitutionApproval,
   isConstitutionApprovalEnvelope,
   inspectApprovalSidecar,
+  buildReceiptConstitutionRef,
+  verifyReceiptRevisionLinkage,
+  approvalChainVerdict,
+  classifyEmbeddedApprovalClaim,
 } from "./approval.js";
 
 export type {
@@ -181,6 +185,10 @@ export type {
   CreateConstitutionApprovalOptions,
   ConstitutionApprovalTimeOptions,
   ApprovalSidecarDiagnostics,
+  ReceiptRevisionLinkage,
+  ReceiptRevisionLinkageVerdict,
+  ReceiptConstitutionReference,
+  ApprovalChainVerdict,
 } from "./approval.js";
 
 export {
