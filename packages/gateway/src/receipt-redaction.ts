@@ -23,8 +23,15 @@
  *     s = value                                    if value is a string
  *     s = json.dumps(value, sort_keys=True)        otherwise (Python-default
  *         separators ", " / ": ", ensure_ascii=True; stringifyPythonEquivalent;
- *         null -> "null")
+ *         null -> "null"; keys in code-point order, so U+E123 sorts before
+ *         U+10400; numbers in Python int / float.__repr__ notation per the
+ *         JSON wire round trip -- see stringifyPythonEquivalent for the JS
+ *         numeric limits)
  *     original_hash = sha256(NFC(s).encode("utf-8")).hexdigest()
+ *
+ *   For structured values ensure_ascii makes s pure ASCII, so the NFC step
+ *   is a no-op there: NFD and NFC spellings inside an object hash
+ *   differently (as in Python); only bare string values are NFC-merged.
  *
  *   Serializing non-string values (rather than trusting their shape) also
  *   satisfies the spec 2.11.4 injection guard: agent-supplied marker-shaped

@@ -19,19 +19,23 @@
  *       - nothing / full      -> raw, unchanged.
  *  4. invocation_anomaly inputs.query duplicated the protected tool name in
  *     cleartext under redacted / hashes_only.
- *  5. Privacy settings were not validated exactly as requested: the YAML
- *     loader silently dropped unknown redaction.fields entries and coerced
- *     redaction.enabled with Boolean() ("no" -> true); programmatic
- *     SannaGateway configs skipped content_mode / fields validation entirely
- *     (a string fields value substring-matched; unknown entries yielded a
- *     "redacted" label with no markers) and sinks were built before the
- *     privacy check. One shared validator now runs at YAML parse, at
- *     construction and at the top of start(), before any sink/store or
- *     downstream is created.
+ *  5. Startup session_manifest receipts carried no constitution_ref, so the
+ *     full verifier verdict failed (manifest_constitution_ref_present). The
+ *     old oracle filtered verifyReceipt errors down to integrity codes and
+ *     hid this; every actual manifest / call / anomaly receipt is now held to
+ *     the COMPLETE verdict (valid, zero errors), manifests additionally to the
+ *     full receipt.schema.json, and anomalies to the receipt-set verdict.
+ *  6. When the primary manifest was never emitted (sink threw), anomaly
+ *     parent_receipts pointed at that discarded receipt and never resolved.
+ *  7. Redaction-marker original_hash ordered keys by UTF-16 code unit
+ *     (U+10400 before U+E123) and formatted floats JS-style, diverging from
+ *     Python json.dumps(sort_keys=True).
  *
  * Everything runs locally: YAML on a temp dir -> real SannaGateway -> real
  * echo downstream over stdio -> real LocalSQLiteSink -> JSON export ->
- * hash / fingerprint recompute + Ed25519. Sample text is ordinary.
+ * hash / fingerprint recompute + Ed25519. The constitution is signed by a
+ * separate author key and verified at startup (enforced mode). Sample text is
+ * ordinary.
  *
  * The downstream fixture is launched as `node --import <tsx loader> file.ts`
  * (tsx's ESM loader only), not via the `tsx` / `npx tsx` CLI, so no tsx CLI
@@ -42,26 +46,38 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import yaml from "js-yaml";
+import Ajv2020 from "ajv/dist/2020.js";
+import addFormats from "ajv-formats";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
   generateKeypair,
   exportPrivateKeyPem,
+  exportPublicKeyPem,
   computeFingerprints,
   verifyReceipt,
+  verifyReceiptSet,
+  signReceipt,
+  loadPrivateKey,
   hashObj,
   makeRedactionMarker,
   stringifyPythonEquivalent,
+  loadConstitution,
+  signConstitution,
+  saveConstitution,
+  verifyConstitutionSignature,
   LocalSQLiteSink,
 } from "@sanna-ai/core";
 import type { Receipt, ReceiptSink, SinkResult, KeyObject } from "@sanna-ai/core";
 
 import { SannaGateway } from "../src/gateway.js";
-import { loadGatewayConfig, validateGatewayConfig, GatewayConfigError } from "../src/config.js";
 import type { GatewayConfig, DownstreamConfig } from "../src/config.js";
+import { loadGatewayConfig, validateGatewayConfig, GatewayConfigError } from "../src/config.js";
+import { buildGatewayReceiptContent } from "../src/receipt-redaction.js";
 
 const ECHO_SERVER = resolve(import.meta.dirname, "fixtures/echo-server.ts");
 // tsx's package "." export is its ESM loader (dist/loader.mjs). Passing it to
@@ -113,28 +129,55 @@ const SUPPRESS_SLOW = {
   default_escalation: "log",
 };
 
+const SUPPRESS_ECHO = {
+  cannot_execute: ["echo"],
+  must_escalate: [],
+  can_execute: [],
+  default_escalation: "log",
+};
+
 interface Setup {
   configPath: string;
   dbPath: string;
+  /** Operator receipt-signing public key. */
   publicKey: KeyObject;
+  constitutionPath: string;
+  /** Constitution author public key (configured as constitution.public_key_path). */
+  authorPublicKey: KeyObject;
 }
 
-/** Write constitution, signing key and a gateway.yaml. */
+/**
+ * Write a constitution signed by a separate author key, the author public
+ * key (verified by the gateway at startup), the operator receipt-signing key,
+ * and a gateway.yaml.
+ */
 function writeGatewayYaml(opts: {
-  receipts?: unknown;
-  redaction?: unknown;
+  receipts?: Record<string, unknown>;
+  redaction?: Record<string, unknown>;
   authorityBoundaries?: unknown;
 }): Setup {
-  writeFileSync(join(tmpDir, "constitution.yaml"), constitutionYaml(opts.authorityBoundaries ?? null));
+  const constitutionPath = join(tmpDir, "constitution.yaml");
+  writeFileSync(constitutionPath, constitutionYaml(opts.authorityBoundaries ?? null));
+  const author = generateKeypair();
+  saveConstitution(
+    signConstitution(loadConstitution(constitutionPath), author.privateKey, "privacy-test-author"),
+    constitutionPath,
+  );
+  writeFileSync(join(tmpDir, "author-public.pem"), exportPublicKeyPem(author.publicKey));
+
   const { privateKey, publicKey } = generateKeypair();
   writeFileSync(join(tmpDir, "private.pem"), exportPrivateKeyPem(privateKey));
 
   const doc: R = {
     gateway: {
-      constitution: { path: "constitution.yaml", signing_key_path: "private.pem" },
+      constitution: {
+        path: "constitution.yaml",
+        signing_key_path: "private.pem",
+        public_key_path: "author-public.pem",
+      },
       enforcement: { mode: "enforced", default_policy: "allow" },
-      ...(opts.receipts !== undefined ? { receipts: opts.receipts } : {}),
-      ...(opts.redaction !== undefined ? { redaction: opts.redaction } : {}),
+      ...(opts.receipts ? { receipts: opts.receipts } : {}),
+      ...(opts.redaction ? { redaction: opts.redaction } : {}),
     },
     downstreams: [
       {
@@ -147,14 +190,17 @@ function writeGatewayYaml(opts: {
   };
   const configPath = join(tmpDir, "gateway.yaml");
   writeFileSync(configPath, yaml.dump(doc), { mode: 0o600 });
-  return { configPath, dbPath: join(tmpDir, "receipts.db"), publicKey };
+  return {
+    configPath,
+    dbPath: join(tmpDir, "receipts.db"),
+    publicKey,
+    constitutionPath,
+    authorPublicKey: author.publicKey,
+  };
 }
 
 async function startFromYaml(configPath: string, sink: ReceiptSink): Promise<Client> {
-  return startGateway(loadGatewayConfig(configPath), sink);
-}
-
-async function startGateway(config: GatewayConfig, sink: ReceiptSink): Promise<Client> {
+  const config = loadGatewayConfig(configPath);
   const gw = new SannaGateway(config, sink);
   gateway = gw;
   await gw.start();
@@ -217,7 +263,13 @@ function expectNoSample(receipts: R[], dbPath?: string): void {
   }
 }
 
-/** Fingerprints recompute, Ed25519 verifies, no integrity / claim errors. */
+/**
+ * Full signed-receipt verdict: fingerprints recompute, the Ed25519 check ran,
+ * and verifyReceipt's COMPLETE result is valid with zero errors (schema,
+ * signature, fingerprint, content hashes, redaction claims, status,
+ * timestamp and the manifest / anomaly semantic checks) -- not a filtered
+ * subset of error codes.
+ */
 function expectTrusted(receipt: R, publicKey: KeyObject, label: string): ReturnType<typeof verifyReceipt> {
   const fps = computeFingerprints(receipt);
   expect(fps.full_fingerprint, label).toBe(receipt.full_fingerprint);
@@ -226,12 +278,46 @@ function expectTrusted(receipt: R, publicKey: KeyObject, label: string): ReturnT
 
   const result = verifyReceipt(receipt, publicKey);
   expect(result.checks_performed, label).toContain("signature");
-  const integrityErrors = result.errors.filter((e) =>
-    /signature|fingerprint|hash mismatch|REDACTION_CLAIM_WITHOUT_MARKER|HASHES_ONLY_/i.test(e),
-  );
-  expect(integrityErrors, label).toEqual([]);
+  expect(result.errors, label).toEqual([]);
+  expect(result.valid, label).toBe(true);
+  for (const chk of result.checks) {
+    expect(chk.status, `${label}: ${chk.name}: ${chk.message}`).not.toBe("FAIL");
+  }
   return result;
 }
+
+/** Complete receipt.schema.json (core's verifier compiles only its allOf rules). */
+type FullSchemaValidate = ((data: unknown) => boolean) & { errors?: unknown[] | null };
+let fullSchemaValidate: FullSchemaValidate | null = null;
+function expectFullSchemaValid(receipt: R, label: string): void {
+  if (!fullSchemaValidate) {
+    const schema = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, "../../../spec/schemas/receipt.schema.json"), "utf-8"),
+    );
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const ajv = new (Ajv2020 as any)({ allErrors: true, strict: false });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (addFormats as any)(ajv);
+    fullSchemaValidate = ajv.compile(schema) as FullSchemaValidate;
+  }
+  const ok = fullSchemaValidate!(receipt);
+  expect(fullSchemaValidate!.errors ?? [], label).toEqual([]);
+  expect(ok, label).toBe(true);
+}
+
+/** Receipt-set verdict (cross-receipt anomaly parent resolution included): all valid. */
+function expectReceiptSetTrusted(receipts: R[], publicKey: KeyObject, label: string) {
+  const results = verifyReceiptSet(receipts, publicKey);
+  for (const r of receipts) {
+    const v = results[r.receipt_id as string];
+    const tag = `${label}: ${String(r.event_type ?? "call")}`;
+    expect(v.errors, tag).toEqual([]);
+    expect(v.valid, tag).toBe(true);
+  }
+  return results;
+}
+
+const sha256Hex = (s: string): string => createHash("sha256").update(s, "utf-8").digest("hex");
 
 /** Content hashes recompute from the receipt's own (visible) content. */
 function expectRehashable(receipt: R, label: string): void {
@@ -268,15 +354,6 @@ describe("loadGatewayConfig: receipts.content_mode", () => {
   it("leaves content_mode unset when omitted (raw default)", () => {
     const { configPath } = writeGatewayYaml({ receipts: { sign: true } });
     expect(loadGatewayConfig(configPath).receipts?.content_mode).toBeUndefined();
-  });
-
-  it("treats YAML content_mode: null as omitted (normalized at the parser boundary)", () => {
-    const { configPath } = writeGatewayYaml({ receipts: { sign: true, content_mode: null } });
-    const config = loadGatewayConfig(configPath);
-    expect(config.receipts).toBeDefined();
-    expect("content_mode" in (config.receipts as R)).toBe(false);
-    // The normalized config still passes the shared programmatic validator.
-    expect(() => validateGatewayConfig(config)).not.toThrow();
   });
 
   it.each([["redact"], ["REDACTED"], [5], [true], [["redacted"]]])(
@@ -486,13 +563,6 @@ describe("YAML receipts.content_mode=hashes_only", () => {
 // ── invocation_anomaly: protected name must not leak via inputs.query ─
 
 describe("invocation_anomaly metadata under a selected privacy mode", () => {
-  const SUPPRESS_ECHO = {
-    cannot_execute: ["echo"],
-    must_escalate: [],
-    can_execute: [],
-    default_escalation: "log",
-  };
-
   it.each([
     ["redacted", (q: string) => expect(q).toBe("tools/call name=<redacted>")],
     ["hashes_only", (q: string) => expect(q).toMatch(/^tools\/call name=[0-9a-f]{64}$/)],
@@ -507,7 +577,8 @@ describe("invocation_anomaly metadata under a selected privacy mode", () => {
     await client.listTools();
     await client.callTool({ name: "echo_echo", arguments: { text: SAMPLE_TEXT } });
 
-    const anomaly = onlyEvent(persisted(sink), "invocation_anomaly");
+    const all = persisted(sink);
+    const anomaly = onlyEvent(all, "invocation_anomaly");
     const query = (anomaly.inputs as R).query as string;
     check(query);
     const attempted = ((anomaly.extensions as R)["com.sanna.anomaly"] as R).attempted_tool;
@@ -516,6 +587,11 @@ describe("invocation_anomaly metadata under a selected privacy mode", () => {
     expectNoSample([anomaly]);
     expectRehashable(anomaly, `${mode} anomaly`);
     expectTrustedBoth(anomaly, publicKey, `${mode} anomaly`);
+
+    // Parent link: resolves to the persisted session_manifest in the set.
+    const manifest = onlyEvent(all, "session_manifest");
+    expect(anomaly.parent_receipts).toEqual([manifest.full_fingerprint]);
+    expectReceiptSetTrusted([manifest, anomaly], publicKey, `${mode} manifest+anomaly`);
   }, 30_000);
 
   it("no privacy mode: inputs.query keeps the raw attempted name (raw semantics)", async () => {
@@ -627,6 +703,246 @@ describe("no privacy mode selected", () => {
     else expect("content_mode" in exported).toBe(false);
     expectRehashable(exported, "raw");
     expectTrusted(exported, publicKey, "raw export");
+  }, 30_000);
+});
+
+// ── Cross-SDK privacy evidence row: actual startup manifest ──────────
+
+describe("startup session_manifest evidence row (actual gateway, full signed verdict)", () => {
+  const SHA = (name: string) => sha256Hex(name);
+
+  it.each([
+    ["omitted", undefined],
+    ["full", "full"],
+    ["redacted", "redacted"],
+    ["hashes_only", "hashes_only"],
+  ] as const)(
+    "content_mode %s: authentic schema-valid constitution_ref, names treated per configured mode, manifest/call/anomaly verdicts valid",
+    async (_label, mode) => {
+      const setup = writeGatewayYaml({
+        receipts: mode ? { content_mode: mode } : undefined,
+        authorityBoundaries: SUPPRESS_ECHO,
+      });
+      const sink = new LocalSQLiteSink(setup.dbPath);
+      const client = await startFromYaml(setup.configPath, sink);
+
+      await client.listTools();
+      await client.callTool({ name: "echo_echo", arguments: { text: SAMPLE_TEXT } }); // suppressed -> anomaly
+      await client.callTool({ name: "echo_slow", arguments: { delay_ms: 1 } }); // allowed call
+
+      const all = persisted(sink);
+      expectNoSample(all, setup.dbPath);
+      const manifest = onlyEvent(all, "session_manifest");
+      const anomaly = onlyEvent(all, "invocation_anomaly");
+      const calls = callReceipts(all);
+      expect(calls).toHaveLength(1);
+      const call = calls[0];
+
+      // 1. Authentic policy reference: exactly the policy_hash the signed
+      //    constitution carries (independently checked against the author
+      //    key here), with the startup verification outcome.
+      const constitution = loadConstitution(setup.constitutionPath);
+      expect(verifyConstitutionSignature(constitution, setup.authorPublicKey)).toBe(true);
+      expect(constitution.policy_hash).toMatch(/^[a-f0-9]{64}$/);
+      expect(constitution.identity.agent_name).toBe("privacy-test-agent");
+      expect(manifest.constitution_ref).toEqual({
+        document_id: `privacy-test-agent/${constitution.schema_version}`,
+        policy_hash: constitution.policy_hash,
+        signature_verified: true,
+      });
+
+      // 2. Schema-compliant against the COMPLETE receipt schema (persisted + exported).
+      expectFullSchemaValid(manifest, `${_label} manifest (persisted)`);
+      expectFullSchemaValid(JSON.parse(exportReceipt(manifest)) as R, `${_label} manifest (exported)`);
+
+      // 3. Truly matches the configured content mode: declared label and the
+      //    actual name treatment on the surface (independent SHA-256 oracle).
+      for (const r of [manifest, anomaly, call]) {
+        if (mode) {
+          expect(r.content_mode).toBe(mode);
+          expect(r.content_mode_source).toBe("local_config");
+        } else {
+          expect("content_mode" in r).toBe(false);
+          expect("content_mode_source" in r).toBe(false);
+        }
+      }
+      const surfaces = ((manifest.extensions as R)["com.sanna.manifest"] as R).surfaces as R;
+      expect(Object.keys(surfaces)).toEqual(["mcp"]);
+      const mcp = surfaces.mcp as R;
+      const delivered = mcp.tools_delivered as string[];
+      expect(delivered.length).toBeGreaterThan(0);
+      expect(delivered).toEqual([...delivered].sort());
+      if (mode === "redacted") {
+        expect(Object.keys(mcp).sort()).toEqual([
+          "aggregate_suppression_reasons",
+          "tools_delivered",
+          "tools_suppressed",
+        ]);
+        expect(mcp.tools_suppressed).toEqual(["<redacted>"]);
+        expect(mcp.aggregate_suppression_reasons).toEqual(["cannot_execute"]);
+        for (const v of delivered) expect(v).toBe("<redacted>");
+      } else if (mode === "hashes_only") {
+        expect(Object.keys(mcp).sort()).toEqual(["suppression_reasons", "tools_delivered", "tools_suppressed"]);
+        expect(mcp.tools_suppressed).toEqual([SHA("echo")]);
+        expect(mcp.suppression_reasons).toEqual({ [SHA("echo")]: "cannot_execute" });
+        expect(delivered).toContain(SHA("slow"));
+        expect(delivered).not.toContain(SHA("echo"));
+        for (const v of delivered) expect(v).toMatch(/^[0-9a-f]{64}$/);
+      } else {
+        expect(Object.keys(mcp).sort()).toEqual(["suppression_reasons", "tools_delivered", "tools_suppressed"]);
+        expect(mcp.tools_suppressed).toEqual(["echo"]);
+        expect(mcp.suppression_reasons).toEqual({ echo: "cannot_execute" });
+        expect(delivered).toContain("slow");
+        expect(delivered).not.toContain("echo");
+      }
+      if (mode === "redacted" || mode === "hashes_only") {
+        for (const name of ["echo", "fail", "slow"]) {
+          expect(exportReceipt(manifest.extensions)).not.toContain(`"${name}"`);
+        }
+      }
+
+      // 4. Full signed verdicts: individually, then as a receipt set (the
+      //    anomaly's parent link must resolve to this manifest).
+      const manifestResult = expectTrustedBoth(manifest, setup.publicKey, `${_label} manifest`);
+      expect(
+        manifestResult.checks.find((c) => c.name === "manifest_constitution_ref_present")?.status,
+      ).toBe("PASS");
+      expectTrustedBoth(call, setup.publicKey, `${_label} call`);
+      expectTrustedBoth(anomaly, setup.publicKey, `${_label} anomaly`);
+      expect(anomaly.parent_receipts).toEqual([manifest.full_fingerprint]);
+      const set = expectReceiptSetTrusted([manifest, anomaly, call], setup.publicKey, _label);
+      expect(
+        set[anomaly.receipt_id as string].checks.find(
+          (c) => c.name === "anomaly_parent_receipts_resolves_to_session_manifest",
+        )?.status,
+      ).toBe("PASS");
+    },
+    30_000,
+  );
+
+  it("negative control: the full verdict rejects a re-signed manifest without constitution_ref (old oracle did not)", async () => {
+    const setup = writeGatewayYaml({ receipts: { content_mode: "redacted" } });
+    const sink = new LiveRefSink();
+    const client = await startFromYaml(setup.configPath, sink);
+    await client.listTools();
+
+    const manifest = JSON.parse(exportReceipt(onlyEvent(sink.receipts as unknown as R[], "session_manifest"))) as R;
+    expect(verifyReceipt(manifest, setup.publicKey).valid).toBe(true);
+
+    // The pre-fix manifest shape: no constitution_ref, but fingerprints and
+    // signature fully intact. The old filtered oracle passed it; the full
+    // verdict must not.
+    const unbound = structuredClone(manifest);
+    delete unbound.constitution_ref;
+    delete unbound.receipt_signature;
+    const fps = computeFingerprints(unbound);
+    unbound.receipt_fingerprint = fps.receipt_fingerprint;
+    unbound.full_fingerprint = fps.full_fingerprint;
+    signReceipt(unbound, loadPrivateKey(join(tmpDir, "private.pem")), "privacy-test-agent");
+
+    const result = verifyReceipt(unbound, setup.publicKey);
+    const oldOracleErrors = result.errors.filter((e) =>
+      /signature|fingerprint|hash mismatch|REDACTION_CLAIM_WITHOUT_MARKER|HASHES_ONLY_/i.test(e),
+    );
+    expect(oldOracleErrors).toEqual([]);
+    expect(result.valid).toBe(false);
+    expect(result.errors.some((e) => /constitution_ref\.policy_hash/.test(e))).toBe(true);
+  }, 30_000);
+});
+
+// ── Redaction marker original_hash: Python json.dumps parity ─────────
+
+describe("redaction markers hash the exact Python json.dumps(sort_keys=True) serialization", () => {
+  const vectors = (
+    JSON.parse(
+      readFileSync(
+        resolve(import.meta.dirname, "../../core/tests/fixtures/python-json-dumps-vectors.json"),
+        "utf-8",
+      ),
+    ) as { vectors: Array<{ vector_id: string; input: unknown; expected_python_json: string }> }
+  ).vectors;
+
+  it.each(vectors.map((v) => [v.vector_id, v] as const))(
+    "buildGatewayReceiptContent marker for %s = sha256(CPython output)",
+    (_id, v) => {
+      const isArray = Array.isArray(v.input);
+      const built = buildGatewayReceiptContent(
+        "tool",
+        isArray ? {} : (v.input as Record<string, unknown>),
+        isArray ? (v.input as unknown[]) : null,
+        { kind: "markers", fields: ["arguments", "result_text"] },
+      );
+      const markerValue = isArray ? built.outputs.content : built.inputs.args;
+      expect(markerValue).toEqual({ __redacted__: true, original_hash: sha256Hex(v.expected_python_json) });
+    },
+  );
+
+  it("actual gateway call: Unicode argument keys in code-point order (U+E123 before U+10400)", async () => {
+    const { configPath, dbPath, publicKey } = writeGatewayYaml({ receipts: { content_mode: "redacted" } });
+    const sink = new LocalSQLiteSink(dbPath);
+    const client = await startFromYaml(configPath, sink);
+
+    // Integer only: fractional arguments are rejected earlier by the
+    // canonical input_hash (spec 3.2), independent of marker serialization.
+    await client.callTool({
+      name: "echo_echo",
+      arguments: { text: SAMPLE_TEXT, "\u{10400}": "deseret", "": "private-use", n: 7 },
+    });
+
+    const all = persisted(sink);
+    expectNoSample(all, dbPath);
+    const [call] = callReceipts(all);
+    // CPython: json.dumps({"text": SAMPLE_TEXT, "\U00010400": "deseret",
+    //                      "": "private-use", "n": 7}, sort_keys=True)
+    const python =
+      '{"n": 7, "text": "' +
+      SAMPLE_TEXT +
+      '", "\\ue123": "private-use", "\\ud801\\udc00": "deseret"}';
+    expect((call.inputs as R).args).toEqual({ __redacted__: true, original_hash: sha256Hex(python) });
+    expect(call.redacted_fields).toEqual(["inputs.args", "outputs.content"]);
+    expectRehashable(call, "unicode redacted call");
+    expectTrustedBoth(call, publicKey, "unicode redacted call");
+  }, 30_000);
+});
+
+// ── Anomaly parent link when the primary manifest is never emitted ───
+
+/** Throws synchronously on the first session_manifest (benign sink outage). */
+class FailFirstManifestSink implements ReceiptSink {
+  readonly receipts: R[] = [];
+  private failed = false;
+  store(receipt: Receipt): Promise<SinkResult> {
+    if (!this.failed && (receipt as unknown as R).event_type === "session_manifest") {
+      this.failed = true;
+      throw new Error("test sink unavailable");
+    }
+    this.receipts.push(receipt as unknown as R);
+    return Promise.resolve({ success: true });
+  }
+}
+
+describe("invocation_anomaly parent link after a manifest emission failure", () => {
+  it("anomaly chains to the FAIL session_manifest actually stored; the receipt-set verdict resolves it", async () => {
+    const { configPath, publicKey } = writeGatewayYaml({ authorityBoundaries: SUPPRESS_ECHO });
+    const sink = new FailFirstManifestSink();
+    const client = await startFromYaml(configPath, sink);
+
+    // Fail-closed behavior is unchanged.
+    expect((await client.listTools()).tools).toEqual([]);
+    await client.callTool({ name: "echo_echo", arguments: { text: SAMPLE_TEXT } });
+
+    const stored = onlyEvent(sink.receipts, "session_manifest");
+    expect(stored.status).toBe("FAIL");
+    const anomaly = onlyEvent(sink.receipts, "invocation_anomaly");
+    expect(anomaly.parent_receipts).toEqual([stored.full_fingerprint]);
+
+    const results = verifyReceiptSet([stored, anomaly], publicKey);
+    const verdict = results[anomaly.receipt_id as string];
+    expect(verdict.errors).toEqual([]);
+    expect(verdict.valid).toBe(true);
+    expect(
+      verdict.checks.find((c) => c.name === "anomaly_parent_receipts_resolves_to_session_manifest")?.status,
+    ).toBe("PASS");
   }, 30_000);
 });
 

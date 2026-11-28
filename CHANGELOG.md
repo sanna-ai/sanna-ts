@@ -3,6 +3,17 @@
 All notable changes to the sanna-ts SDK are documented here.
 Format: Keep a Changelog. Versioning: Semantic Versioning.
 
+## [Unreleased] -- gateway manifest privacy evidence
+
+### Fixed
+- `@sanna-ai/gateway`: startup `session_manifest` receipts (and the best-effort FAIL manifest) now carry `constitution_ref` -- `document_id` (`{agent_name}/{schema_version}`), the `policy_hash` the loaded constitution actually holds, and `signature_verified` (the startup check's outcome; `null` when no public key is configured). Previously the field was absent, so every gateway manifest failed the full verifier verdict (`manifest_constitution_ref_present`). An unsigned constitution has no `policy_hash`; no placeholder or gateway-computed digest is substituted, so such manifests remain visibly unbound.
+- `@sanna-ai/gateway`: when the primary manifest is never emitted (signing or synchronous sink failure), `invocation_anomaly.parent_receipts` now points at the FAIL manifest actually stored instead of the discarded primary, so the parent resolves in `verifyReceiptSet`. Fail-closed `tools/list` behavior is unchanged.
+- `@sanna-ai/core` `stringifyPythonEquivalent` (gateway `original_hash` recipe and FIX-12 re-serialization): object keys are ordered by Unicode code point like Python `sort_keys` (U+E123 now precedes U+10400; UTF-16 order inverted them), and numbers follow Python `json.dumps` (`1e-05`, `1.5e-07`; `NaN` / `Infinity` per the default `allow_nan=True`; `bigint` as an exact int). JS numeric limits (`1.0`/`1e3`/`-0.0` become integral; integers past double precision are pre-rounded by `JSON.parse`) are documented in the source and pinned as vectors. Canonical hashing, fingerprints and signatures are unchanged; published spec vectors and existing receipts are unaffected (verification never recomputes `original_hash`).
+
+### Added
+- `packages/core/tests/fixtures/python-json-dumps-vectors.json` + `python-json-dumps-vectors.test.ts`: cross-language vectors (expected CPython output strings; the fixture embeds a CPython one-liner to confirm them).
+- `packages/gateway/tests/receipt-privacy.test.ts`: the filtered error-code oracle is replaced by the full signed verdict (`valid`, zero errors) for actual manifest / call / anomaly receipts; a per-`content_mode` startup-manifest evidence row (authentic schema-valid `constitution_ref`, full-schema validation, name treatment matching the configured mode, receipt-set parent resolution); an end-to-end Unicode-key marker row; and the manifest-failure parent-link regression.
+
 ## [Unreleased] -- 2026-07-10 (SAN-836)
 
 ### Changed

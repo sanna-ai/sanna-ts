@@ -1,0 +1,80 @@
+{
+  "version": "1.0.0",
+  "description": "Cross-language vectors for the gateway original_hash serialization of structured values (spec 2.11.1 markers on inputs.args / outputs.content): s = json.dumps(value, sort_keys=True) with CPython defaults (separators ', ' and ': ', ensure_ascii=True, allow_nan=True); original_hash = sha256(NFC(s).encode('utf-8')).hexdigest(). Each 'input' is the JSON value as decoded by that language's standard JSON parser from this file (Python json.load, JS JSON.parse) -- i.e. the same wire semantics as MCP tool arguments. Each 'expected_python_json' is the exact CPython output string. Hashes are intentionally not stored: they are sha256(NFC(expected_python_json)) by definition, and consumers compute them. Confirm the expected strings against CPython with: python3 -I -c \"import json,sys; d=json.load(open(sys.argv[1])); bad=[v['vector_id'] for v in d['vectors']+d['js_numeric_limits'] if json.dumps(v['input'], sort_keys=True) != v['expected_python_json']]; print('MISMATCH', bad) if bad else print('OK')\" python-json-dumps-vectors.json",
+  "vectors": [
+    {
+      "vector_id": "keys-bmp-private-use-vs-supplementary",
+      "description": "Python sort_keys orders by code point: U+E123 (BMP private use) sorts BEFORE U+10400 (supplementary). JS UTF-16 code-unit order put U+10400 (surrogate 0xD801) first.",
+      "input": {"\ud801\udc00": "deseret", "\ue123": "private-use", "a": "ascii"},
+      "expected_python_json": "{\"a\": \"ascii\", \"\\ue123\": \"private-use\", \"\\ud801\\udc00\": \"deseret\"}",
+      "legacy_ts_serialization": "{\"a\": \"ascii\", \"\\ud801\\udc00\": \"deseret\", \"\\ue123\": \"private-use\"}"
+    },
+    {
+      "vector_id": "keys-mixed-planes-nested",
+      "description": "Nested objects and an object inside an array, each mixing Latin-1, high-BMP (U+FB01, U+FFFD) and supplementary (U+1F600) keys.",
+      "input": {"z": {"\ud83d\ude00": 1, "\ufffd": 2, "\u00e9": 3}, "\u0101": [{"\ud83d\ude00": true, "\ufb01": false}]},
+      "expected_python_json": "{\"z\": {\"\\u00e9\": 3, \"\\ufffd\": 2, \"\\ud83d\\ude00\": 1}, \"\\u0101\": [{\"\\ufb01\": false, \"\\ud83d\\ude00\": true}]}",
+      "legacy_ts_serialization": "{\"z\": {\"\\u00e9\": 3, \"\\ud83d\\ude00\": 1, \"\\ufffd\": 2}, \"\\u0101\": [{\"\\ud83d\\ude00\": true, \"\\ufb01\": false}]}"
+    },
+    {
+      "vector_id": "string-escapes-ensure-ascii",
+      "description": "ensure_ascii escapes: Latin-1, BMP symbol, supplementary as a lowercase surrogate pair, DEL (0x7f), tab, quote and backslash.",
+      "input": {"note": "caf\u00e9 \u2615 \ud83d\ude00", "ctl": "tab\there\u007f", "q": "say \"hi\" \\ back"},
+      "expected_python_json": "{\"ctl\": \"tab\\there\\u007f\", \"note\": \"caf\\u00e9 \\u2615 \\ud83d\\ude00\", \"q\": \"say \\\"hi\\\" \\\\ back\"}"
+    },
+    {
+      "vector_id": "structured-nfd-not-merged",
+      "description": "Inside a structured value the NFC step runs AFTER ensure_ascii escaping, so it is a no-op: the NFD spelling stays distinct from the NFC spelling (vector structured-nfc-counterpart) and hashes differently. Only bare string values are NFC-merged.",
+      "input": {"k": "cafe\u0301"},
+      "expected_python_json": "{\"k\": \"cafe\\u0301\"}"
+    },
+    {
+      "vector_id": "structured-nfc-counterpart",
+      "description": "NFC counterpart of structured-nfd-not-merged.",
+      "input": {"k": "caf\u00e9"},
+      "expected_python_json": "{\"k\": \"caf\\u00e9\"}"
+    },
+    {
+      "vector_id": "numbers-wire-round-trip",
+      "description": "Integer tokens stay Python int; fraction/exponent tokens are Python float rendered by float.__repr__ (fixed notation for decimal exponents -4..15, else at least two exponent digits with an explicit sign).",
+      "input": {"zero": 0, "int": 42, "neg": -7, "max_safe": 9007199254740991, "frac": 0.5, "pi": 3.14159, "small": 0.0001, "neg_small": -0.00012, "smaller": 0.00001, "tiny": 1.5e-7, "neg_tiny": -2.5e-10, "big_int_token": 100000000000000000000, "big_float": 1e21, "huge": 1.7976931348623157e308},
+      "expected_python_json": "{\"big_float\": 1e+21, \"big_int_token\": 100000000000000000000, \"frac\": 0.5, \"huge\": 1.7976931348623157e+308, \"int\": 42, \"max_safe\": 9007199254740991, \"neg\": -7, \"neg_small\": -0.00012, \"neg_tiny\": -2.5e-10, \"pi\": 3.14159, \"small\": 0.0001, \"smaller\": 1e-05, \"tiny\": 1.5e-07, \"zero\": 0}",
+      "legacy_ts_serialization": "{\"big_float\": 1e+21, \"big_int_token\": 100000000000000000000, \"frac\": 0.5, \"huge\": 1.7976931348623157e+308, \"int\": 42, \"max_safe\": 9007199254740991, \"neg\": -7, \"neg_small\": -0.00012, \"neg_tiny\": -2.5e-10, \"pi\": 3.14159, \"small\": 0.0001, \"smaller\": 0.00001, \"tiny\": 1.5e-7, \"zero\": 0}"
+    },
+    {
+      "vector_id": "json-literals-and-nesting",
+      "description": "Top-level array with every JSON literal kind, empty containers, and a nested object needing key sorting.",
+      "input": [null, true, false, "", [], {}, [1, "two", {"b": null, "a": [3.25, -1]}]],
+      "expected_python_json": "[null, true, false, \"\", [], {}, [1, \"two\", {\"a\": [3.25, -1], \"b\": null}]]"
+    }
+  ],
+  "js_numeric_limits": [
+    {
+      "vector_id": "limit-integral-float-token",
+      "description": "Python decodes 1.0 as float; JS has one number type and decodes it as 1. Not reproducible from the JS value.",
+      "input": {"v": 1.0},
+      "expected_python_json": "{\"v\": 1.0}",
+      "ts_serialization": "{\"v\": 1}"
+    },
+    {
+      "vector_id": "limit-integral-exponent-token",
+      "description": "Python decodes 1e3 as float 1000.0; JS decodes 1000.",
+      "input": {"v": 1e3},
+      "expected_python_json": "{\"v\": 1000.0}",
+      "ts_serialization": "{\"v\": 1000}"
+    },
+    {
+      "vector_id": "limit-negative-zero-float",
+      "description": "Python keeps float -0.0; JS -0 is integral and String(-0) is \"0\".",
+      "input": {"v": -0.0},
+      "expected_python_json": "{\"v\": -0.0}",
+      "ts_serialization": "{\"v\": 0}"
+    },
+    {
+      "vector_id": "limit-integer-beyond-double-precision",
+      "description": "Python ints are exact; JSON.parse rounds this token to the nearest double before serialization, so the TS digits differ.",
+      "input": {"v": 12345678901234567891},
+      "expected_python_json": "{\"v\": 12345678901234567891}"
+    }
+  ]
+}

@@ -113,6 +113,10 @@ export class SannaGateway {
   private _constitution!: Constitution;
   private _signingKey: KeyObject | null = null;
   private _publicKey: KeyObject | null = null;
+  // Outcome of the startup constitution signature check: null when no
+  // public key is configured (not checked). Recorded in manifest
+  // constitution_ref.signature_verified.
+  private _constitutionSignatureVerified: boolean | null = null;
   private _receiptStore: ReceiptStore | null = null;
   private _receiptSink: ReceiptSink | null = null;
   private _escalationStore: EscalationStore | null = null;
@@ -187,6 +191,7 @@ export class SannaGateway {
         this._constitution,
         this._publicKey,
       );
+      this._constitutionSignatureVerified = sigValid;
       if (!sigValid) {
         if (this._config.enforcement.mode === "enforced") {
           throw new Error(
@@ -1024,11 +1029,43 @@ export class SannaGateway {
     return mutableReceipt;
   }
 
+  /**
+   * constitution_ref for session_manifest receipts (spec 2.6, 6.7): binds the
+   * manifest to the constitution in force at session start (verifier check
+   * manifest_constitution_ref_present).
+   *
+   * Carries only the policy_hash the loaded constitution actually holds --
+   * the value its Ed25519 signature covers and that `sanna verify
+   * --constitution` and bundle verification compare against -- and only when
+   * it is schema-valid (16 or 64 lowercase hex). An unsigned constitution has
+   * no policy_hash: no placeholder ("" or a gateway-computed digest) is
+   * fabricated, so that manifest stays visibly unbound.
+   *
+   * signature_verified states what start() established: true / false when a
+   * public key was configured, "no_signature" when the constitution carries
+   * no signature value, null when no key was configured (not checked).
+   */
+  private _manifestConstitutionRef(): Record<string, unknown> | undefined {
+    const c = this._constitution;
+    const policyHash = c.policy_hash;
+    if (typeof policyHash !== "string" || !/^[a-f0-9]{16}([a-f0-9]{48})?$/.test(policyHash)) {
+      return undefined;
+    }
+    return {
+      document_id: `${c.identity.agent_name}/${c.schema_version}`,
+      policy_hash: policyHash,
+      signature_verified: c.provenance.signature?.value
+        ? this._constitutionSignatureVerified
+        : "no_signature",
+    };
+  }
+
   private async _emitSessionManifest(): Promise<boolean> {
     // Use originalName so evaluateAuthority can match against constitution patterns.
     // Namespaced names (e.g. "echo_echo") normalize differently from "echo" and
     // would not match constitution entries like cannot_execute: ["echo"].
     const mcpToolNames = this._allTools.map((t) => t.originalName);
+    const constitutionRef = this._manifestConstitutionRef();
 
     try {
       const manifestExt = generateManifest(
@@ -1047,6 +1084,7 @@ export class SannaGateway {
         checks: [],
         status: "PASS",
         workflow_id: this._workflowId,
+        constitution_ref: constitutionRef,
         content_mode: this._contentMode,
         content_mode_source: this._contentMode ? "local_config" : null,
         enforcementSurface: "gateway",
@@ -1085,6 +1123,7 @@ export class SannaGateway {
           checks: [],
           status: "FAIL",
           workflow_id: this._workflowId,
+          constitution_ref: constitutionRef,
           content_mode: this._contentMode,
           content_mode_source: this._contentMode ? "local_config" : null,
           enforcementSurface: "gateway",
@@ -1093,9 +1132,12 @@ export class SannaGateway {
           event_type: "session_manifest",
           agent_identity: { agent_session_id: this._agentSessionId },
         }) as Record<string, unknown>;
-        if (!this._manifestFullFingerprint) {
-          this._manifestFullFingerprint = failReceipt.full_fingerprint as string;
-        }
+        // Reaching this catch means the primary manifest was never handed to
+        // the sink (signing or synchronous persistence threw), even if its
+        // fingerprint was already captured above. invocation_anomaly receipts
+        // must chain to the session_manifest actually emitted -- this FAIL
+        // receipt -- or their parent_receipts can never resolve (spec 6.7).
+        this._manifestFullFingerprint = failReceipt.full_fingerprint as string;
         this._storeReceipt(failReceipt);
       } catch (failErr) {
         console.error(`session_manifest FAIL receipt also failed: ${failErr}`);

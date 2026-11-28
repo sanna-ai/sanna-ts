@@ -53,16 +53,79 @@ function _escapeStringPython(s: string): string {
   return result;
 }
 
+// Python's sort_keys=True orders str keys by Unicode CODE POINT. JS's default
+// Array#sort compares UTF-16 code units, which puts supplementary-plane keys
+// (encoded with surrogates 0xD800-0xDFFF) BEFORE BMP keys in 0xE000-0xFFFF:
+// e.g. U+10400 before U+E123, where Python puts U+E123 first. Lone surrogates
+// compare as their own code point, exactly as Python str comparison does.
+function _compareCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!;
+    const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  if (i < a.length) return 1;
+  if (j < b.length) return -1;
+  return 0;
+}
+
+// Python json.dumps rendering of a JS number.
+//
+// JS has a single IEEE-754 double type, so int-vs-float identity is not
+// recoverable from a JS value: JSON "1" and "1.0" both parse to 1 here, while
+// Python json.loads yields int 1 ("1") and float 1.0 ("1.0"). The defined
+// mapping is the JSON wire round trip: render the value exactly as Python's
+// json.dumps renders what Python's json.loads produces from JS's own JSON
+// token for the number (JSON.stringify(v) === String(v) for finite v):
+//   - integer token (no ".", no exponent: every integral |v| < 1e21)
+//       -> Python int  -> the same digits ("-0" never occurs; String(-0) is "0")
+//   - otherwise (non-integral, or integral |v| >= 1e21 rendered "1e+21")
+//       -> Python float -> float.__repr__: the same shortest round-trip digits
+//          JS uses, in Python notation -- fixed for decimal exponents -4..15,
+//          else "d[.ddd]e(+|-)XX" with a sign and at least two exponent digits
+//          (1e-05, 1.5e-07, 1e+21), where JS writes 0.00001, 1.5e-7.
+// NaN / +-Infinity follow json.dumps' default allow_nan=True ("NaN",
+// "Infinity", "-Infinity"); they never arrive from JSON input.
+// Known JS limits (no Python parity possible from the JS value alone):
+// integral float tokens such as 1.0 / 1e3 / -0.0 (Python "1.0" / "1000.0" /
+// "-0.0", here "1" / "1000" / "0"), and integer tokens that a double cannot
+// represent exactly (|n| > 2**53 generally), which JSON.parse has already
+// rounded. A bigint is rendered as the exact Python int.
+function _stringifyNumberPython(value: number): string {
+  if (Number.isNaN(value)) return "NaN";
+  if (value === Infinity) return "Infinity";
+  if (value === -Infinity) return "-Infinity";
+  const token = String(value);
+  if (/^-?\d+$/.test(token)) return token;
+  const [mantissa, expText] = value.toExponential().split("e");
+  const exp = Number(expText);
+  if (exp >= -4 && exp < 16) {
+    // JS also uses fixed notation here, with the same shortest digits.
+    return token.includes(".") ? token : `${token}.0`;
+  }
+  const absExp = Math.abs(exp);
+  return `${mantissa}e${exp < 0 ? "-" : "+"}${absExp < 10 ? "0" : ""}${absExp}`;
+}
+
 // Byte-identical to Python's json.dumps(value, sort_keys=True) with
-// default separators (', ', ': ') and ensure_ascii=True.
-// Required for FIX-12 cross-SDK parity of pre-existing-marker re-serialization.
+// default separators (', ', ': ') and ensure_ascii=True, for JSON-shaped
+// values (null, booleans, numbers per _stringifyNumberPython, strings,
+// arrays, plain objects with string keys).
+// Required for FIX-12 cross-SDK parity of pre-existing-marker re-serialization
+// and for the gateway's original_hash recipe (spec 2.11.1).
 export function stringifyPythonEquivalent(value: unknown): string {
   if (value === null || value === undefined) return "null";
   if (value === true) return "true";
   if (value === false) return "false";
   if (typeof value === "number") {
-    if (!isFinite(value)) return "null"; // Python raises ValueError, but fallback for safety
-    return String(value);
+    return _stringifyNumberPython(value);
+  }
+  if (typeof value === "bigint") {
+    return value.toString();
   }
   if (typeof value === "string") {
     return _escapeStringPython(value);
@@ -72,7 +135,7 @@ export function stringifyPythonEquivalent(value: unknown): string {
   }
   if (typeof value === "object") {
     const obj = value as Record<string, unknown>;
-    const keys = Object.keys(obj).sort();
+    const keys = Object.keys(obj).sort(_compareCodePoints);
     const pairs = keys.map((k) => `${_escapeStringPython(k)}: ${stringifyPythonEquivalent(obj[k])}`);
     return "{" + pairs.join(", ") + "}";
   }
