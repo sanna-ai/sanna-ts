@@ -3,13 +3,14 @@
 All notable changes to the sanna-ts SDK are documented here.
 Format: Keep a Changelog. Versioning: Semantic Versioning.
 
-## [1.6.0] -- Unreleased (release candidate; not published)
+## [1.6.0] -- Unreleased
 
-Candidate entry for coordinator consolidation at integration; the
-`[Unreleased]` sections below are expected to fold into it. Minor bump because
-the release carries fingerprint-affecting changes, which the versioning rule
-forbids in a patch release. `SPEC_VERSION` / `CHECKS_VERSION` unchanged in
-this checkout.
+### Verification and runtime
+
+- Strict bundle verification authenticates embedded exact approvals, evaluates the approver against configured trust and reports shared keys and revision linkage. AARM R5 reports the number of authenticated and unsigned receipts.
+- Enforced gateway startup requires a trusted author key and v2 policy signature. Call receipts identify which checks ran and the coverage of declared invariants.
+- CLI subprocess and HTTP interceptors sign ordinary receipts when configured. Hashes-only storage retains original digests and omits raw inputs and outputs. Enforced startup waits for the sink to acknowledge the manifest.
+- New receipt writers and signers reject integers outside ±(2^53 − 1). Gateway input and action digests follow §7.2. The reasoning digest hashes the raw UTF-8 justification, or empty bytes when absent. Readers recognize historical TypeScript input commitments and identify omitted content.
 
 ### Changed
 - All four packages 1.5.2 -> 1.6.0; internal `@sanna-ai/*` dependency floors -> `^1.6.0`; core `TOOL_VERSION` -> `1.6.0`.
@@ -19,107 +20,107 @@ this checkout.
 - `@sanna-ai/cli`: dedicated `sanna-verify` bin -- the existing `verify` command as a standalone, verify-only entry (`dist/sanna-verify.js`); same options, output and exit status as `sanna verify`. No generate/sign/keygen/bundle/gateway dispatch.
 - `docs/verifier-first-staging.md`: reader-first staging runbook and the limits of the command-level guarantee.
 
-## [Unreleased] -- receipt Unicode key order (spec §3.1)
+### receipt Unicode key order (spec §3.1)
 
-### Fixed
+#### Fixed
 - `@sanna-ai/core`: receipts are now written with spec §3.1 Sanna Canonical JSON -- object property names ordered by the byte order of their UTF-8 encoding (Python `sort_keys`, code-point order), recursively, with integer-looking names ordered lexically. This applies to `context_hash` / `output_hash`, every `hash_obj` fingerprint component (short and full fingerprint), the `receipt_sig_v1` signing bytes (after the existing sanitization), library redaction rehashing and the gateway input digest. Earlier releases ordered names by UTF-16 code units (JCS), which differs from §3.1 only when a supplementary-plane character meets U+E000..U+FFFF at the same position (e.g. U+10400 vs U+E123). New receipts reject property names containing unpaired surrogates (no defined UTF-8 order). Arrays and scalar serialization are unchanged.
 - Verification (`verifyReceipt`, `verifyReceiptSet`, `verifyBundle`, AARM R5, MCP `verify_receipt`): content hashes, both fingerprints and the signature are evaluated together under the §3.1 profile first. Only when that does not fully verify and the receipt contains property names the two orders sort differently is the whole set re-evaluated under the legacy UTF-16 profile, so historical TypeScript receipts keep verifying (warning `LEGACY_UTF16_KEY_ORDER`). Results are never combined across profiles; issuer labels play no part; unsigned receipts are never treated as authenticated. `VerificationResult.canonical_profile` reports the profile used. `verifyBundle` now derives its schema, fingerprint and signature steps from one `verifyReceipt` call.
 - `signReceipt` keeps re-signed historical receipts verifiable: signing bytes are §3.1, except when an existing receipt's fingerprints (and any content digest that distinguishes the two orders) reproduce only under the legacy UTF-16 order and not under §3.1 -- an unchanged historical TypeScript receipt re-signed with a new key. That receipt is signed in the same legacy order, keeping its `receipt_id`, hashes and fingerprints, instead of becoming an unverifiable mixed-profile receipt. The choice is derived only from recomputed evidence (no labels, no caller-selectable legacy mode); receipts from `generateReceipt` always sign §3.1.
 - `@sanna-ai/gateway` `computeInputHash` (receipt triad `input_hash`, over caller-supplied argument names) uses `hashReceiptObj` (§3.1), matching Python. `computeReasoningHash` and the rest of the triad are unchanged.
 - `canonicalize` / `hashObj` are unchanged, so constitutions, approvals, identity claims and other non-receipt artifacts keep their bytes.
 
-### Added
+#### Added
 - `canonicalizeReceipt`, `hashReceiptObj`, `RECEIPT_CANONICAL_PROFILE`, `LEGACY_RECEIPT_CANONICAL_PROFILE`, `ReceiptCanonicalProfile`; optional `profile` argument on `computeFingerprints` / `computeFingerprintInput` (default §3.1).
 
-## [Unreleased] -- gateway manifest privacy evidence
+### gateway manifest privacy evidence
 
-### Fixed
+#### Fixed
 - `@sanna-ai/gateway`: every gateway-generated receipt -- tool-call receipts, the startup `session_manifest` (primary and best-effort FAIL) and `invocation_anomaly` -- now carries `constitution_ref` built by core's `buildReceiptConstitutionRef` (the helper the MCP server already uses), computed once at startup from the in-memory constitution and configured author key (no second policy/key file read). It names the running policy exactly: `document_id` (`{agent_name}/{schema_version}`), `policy_hash`, and the spec §2.6 author-signature reference (`signature`, `key_id`, `signed_by`, `signed_at`, `scheme`), so `verifyReceiptRevisionLinkage` can link gateway receipts to an approved revision. `signature_verified` is the trusted-author result under the configured public key (`true` / `false`; `null` when no key is configured; `"no_signature"` when unsigned) -- never upgraded or downgraded. A stored `policy_hash` is always carried verbatim (author-signed hashes are never recomputed). Only an unsigned constitution with no stored `policy_hash` gets core `computeConstitutionHash` of the running policy, still stated as `"no_signature"`. Previously manifests carried only `document_id` / `policy_hash` / `signature_verified` (and no `constitution_ref` at all for unsigned constitutions), and call and anomaly receipts carried none, so manifests failed the full verifier verdict (`manifest_constitution_ref_present`) and no gateway receipt could be tied to an exact revision.
 - `@sanna-ai/gateway`: when the primary manifest is never emitted (signing or synchronous sink failure), `invocation_anomaly.parent_receipts` now points at the FAIL manifest actually stored instead of the discarded primary, so the parent resolves in `verifyReceiptSet`. Fail-closed `tools/list` behavior is unchanged.
 - `@sanna-ai/core` `stringifyPythonEquivalent` (gateway `original_hash` recipe and FIX-12 re-serialization): object keys are ordered by Unicode code point like Python `sort_keys` (U+E123 now precedes U+10400; UTF-16 order inverted them), and numbers follow Python `json.dumps` (`1e-05`, `1.5e-07`; `NaN` / `Infinity` per the default `allow_nan=True`; `bigint` as an exact int). JS numeric limits (`1.0`/`1e3`/`-0.0` become integral; integers past double precision are pre-rounded by `JSON.parse`) are documented in the source and pinned as vectors. Canonical hashing, fingerprints and signatures are unchanged; published spec vectors and existing receipts are unaffected (verification never recomputes `original_hash`).
 
-### Added
+#### Added
 - `packages/core/tests/fixtures/python-json-dumps-vectors.json` + `python-json-dumps-vectors.test.ts`: cross-language vectors (expected CPython output strings; the fixture embeds a CPython one-liner to confirm them).
 - `packages/gateway/tests/receipt-privacy.test.ts`: the filtered error-code oracle is replaced by the full signed verdict (`valid`, zero errors) for actual manifest / call / anomaly receipts; a per-`content_mode` startup-manifest evidence row (authentic schema-valid `constitution_ref`, full-schema validation, name treatment matching the configured mode, receipt-set parent resolution); an end-to-end Unicode-key marker row; and the manifest-failure parent-link regression. The evidence row pins the exact author-signature `constitution_ref` on the manifest, call and anomaly receipts. A new `constitution_ref` block records real gateway sessions with a constitution author key distinct from the receipt key: signed with the author key configured (`signature_verified: true`, linkage `verified`), with no key configured (`null`, linkage `mismatched`), and with an unrelated key configured in advisory mode (`false`, linkage `mismatched`); and unsigned (`computeConstitutionHash` `policy_hash`, `"no_signature"`, no signature fields). Each record is held to the full schema, the full signed verdict and the receipt-set verdict.
 
-## [Unreleased] -- Constitution policy_hash cross-SDK parity
+### Constitution policy_hash cross-SDK parity
 
-### Fixed
+#### Fixed
 - `@sanna-ai/core`: `signConstitution` now writes the protocol `policy_hash` -- Python `compute_constitution_hash`, i.e. SHA-256 of the canonical JSON of the policy-core subset of the v2 signable form (identity, boundaries, trust_tiers, halt_conditions, invariants, [authority_boundaries], [trusted_sources], [reasoning]; spec Section 5.3 "policy_hash scope"), with boundaries, halt_conditions and invariants sorted by `id` and each of `trust_tiers.autonomous` / `requires_approval` / `prohibited` sorted by string (Unicode code-point order, as Python sorts), so the hash does not depend on authored list order. Signature material (v1 and v2 signable bytes) keeps the authored order. Previously it hashed the whole sanitized signable dict, which included provenance, the signature block (key_id, signed_by, signed_at, scheme) and whatever `policy_hash` the input already carried. New TS signatures therefore produced a hash Python never computes, and re-signing identical policy changed the hash. The new value depends only on policy content: it is the same for any signer, key, time, signing version (v1 or v2) and any stale input hash, and equals the Python value for every vector in `spec/fixtures/constitution-signable-vectors*.json` and both Python-signed spec constitutions. v1 and v2 signable bytes are unchanged.
 
-### Added
+#### Added
 - `computeConstitutionHash(constitution)` -- the protocol policy hash.
 - `inspectConstitutionPolicyHash(constitution, publicKey)` -- reports `status` (`core`, `legacy_ts_signable`, `missing`, `unrecognized`), the stored and recomputed core hash, the raw signature result, and for legacy documents the legacy scope (`signing_version`, `prior_policy_hash`: `none` | `core`). `legacy_ts_signable` is reported only when the Ed25519 signature verifies under the supplied key.
 - `sanna verify-constitution` prints `Hash: LEGACY ...` for a historical TS signable-form hash (still exit 0) and `Hash: FAILED -- policy_hash ... does not match the constitution content` when the signature is valid but the stored hash is not.
 
-### Security
+#### Security
 - `verifyConstitutionSignature` now also requires the stored `policy_hash` to describe the signed content: either the core hash, or a historical TS signable-form hash that this signature authenticates. A validly signed document carrying a fabricated or stale hash (e.g. a core rule edited and re-signed while keeping the old hash) now returns `false`, so receipts are not bound to a hash that does not describe the policy. Documents without a stored `policy_hash` are unaffected.
 - Compatibility limit: a historical TS hash is recognized only when the document carried no `policy_hash`, or the core hash of the same content, at signing time (first signing, or re-signing a Python-signed document). A document re-signed by an earlier TS release while it already carried an earlier TS hash cannot be reproduced -- that prior value is not stored -- so it is reported `unrecognized` and `verifyConstitutionSignature` fails closed for it. Remedy: re-sign with this release, which writes the core hash. Historical TS hashes are not the cross-SDK protocol hash; receipts that referenced them keep that value as written.
 
-## [Unreleased] -- 2026-07-10 (SAN-836)
+### 2026-07-10 (SAN-836)
 
-### Changed
+#### Changed
 - BREAKING BEHAVIOR CHANGE: `sannaObserve` and `withSannaGovernance` (`packages/core/src/middleware.ts`) now default to `enforcementMode: "enforced"` (was `"advisory"`), matching the Python SDK's `@sanna_observe` decorator, which has no mode toggle and always enforces. Previously, a constitution with a halt-severity condition (a `cannot_execute` authority boundary, or an invariant/coherence check whose failure resolves to `critical` or `high` severity) was detected but not enforced by default -- the wrapped function's result was returned to the caller as if nothing had happened. The same constitution now HALTS by default (throws `SannaHaltError`), matching what Python has always done. Callers who want observe-only behavior must now pass `enforcementMode: "advisory"` explicitly; `"permissive"` (skips coherence checks entirely) is unchanged. Checks that fail at `"warn"` or `"log"` enforcement level (severity `medium`/`low`, outside `HALT_SEVERITIES = {critical, high}`) are still recorded on the receipt but never halt, in any mode -- this flip is scoped to the default value only and does not touch halt-severity gating. This is a DEFAULT-POSTURE change only: it does not make TS's and Python's halt conditions identical (which conditions resolve to a halt-severity check still differs cross-SDK; tracked separately under SAN-849/850/851). `@sanna-ai/gateway` and `@sanna-ai/mcp-server` are out of scope -- both have their own independent `enforcement.mode` configuration and do not call `sannaObserve`.
 - Composition note: TS fails closed on invariants it cannot classify (`UNKNOWN_TYPE` status, severity derived from the invariant's own `enforcement: "halt"` setting -> `critical`) -- a separate, already-tracked over-block defect (SAN-850). Because the new default is `"enforced"`, that over-block is now default-active for any constitution containing an invariant TS does not recognize, where previously it was inert under the advisory default. SAN-850 is a required companion fix in the same release batch as this change.
 
-### Fixed
+#### Fixed
 - `packages/core/tests/middleware.test.ts`, `packages/core/tests/middleware-sink.test.ts`, `packages/core/tests/redaction.test.ts`: tests that wrapped a halt-severity constitution without an explicit `enforcementMode` and asserted continuation are migrated by intent. Tests whose purpose was observing receipt/sink/redaction content (not enforcement) are pinned to `enforcementMode: "advisory"` explicitly, preserving their pre-flip behavior byte-for-byte. The one test whose purpose was the default itself (`should default to advisory mode`) is renamed and rewritten to assert the new enforced default.
 
-### Added
+#### Added
 - `packages/core/tests/san836-enforcing-default.test.ts` (new): isolates the default-flip from SAN-850 by using only recognized halt conditions (an authority `cannot_execute` boundary; a recognized `required_keywords` invariant) -- never the unrecognized-invariant shape SAN-850 covers. Asserts the new default enforces on a clean halt condition, that explicit `"advisory"` still opts out, that an all-recognized-and-passing constitution is not over-blocked, and that a recognized invariant failing at `"warn"` severity is recorded but does not halt.
 
-## [Unreleased] -- 2026-07-10 (SAN-828)
+### 2026-07-10 (SAN-828)
 
-### Security
+#### Security
 - `@sanna-ai/gateway`: the escalation approval token is no longer returned in the agent-visible MCP tool response. `_handleToolCall`'s escalate branch (`packages/gateway/src/gateway.ts`) previously put `token: esc.token` directly into the JSON returned to the calling agent, and `delivery_methods` defaulted to `["inline"]` -- so an agent that triggered an escalation received the very token needed to approve it, and could call `sanna_approve_escalation` on itself with no operator involved. The escalated response now returns only `status`, `reason`, `escalation_id`, `expires_at`, and `receipt_id`. Token delivery is now out-of-band: the default delivery method is `"stderr"` (matching the Python gateway's `token_delivery = token_delivery or ["stderr"]` / `_deliver_token`, `src/sanna/gateway/server.py`), which writes `[SANNA] Approval token for escalation <id>: <token>` directly to `process.stderr` -- the operator's console, not the agent's stdout/JSON-RPC channel. `"inline"` is no longer a supported delivery channel: if a config still lists it, it is ignored and a one-time warning is written to stderr explaining why. `"file"` delivery now emits the same insecurity warning Python does (agents with file-reading tools can read a file-delivered token and self-approve). If the effective delivery list is empty after removing `"inline"`, the gateway fails closed -- it warns to stderr that the escalation has no out-of-band channel and cannot be approved, and leaves it pending, rather than falling back to inline. The escalation store (`packages/gateway/src/escalation.ts`, hash-only at rest) and the approve-handler's token verification (`gateway.ts` `_handleMetaTool`) are unchanged.
 - Scoped claim: this closes self-approval for an agent that interacts with the gateway only through MCP tool calls. It does not defend against an agent with independent access to the gateway's `hmac_secret` (which could recompute a valid token) or to an agent-readable delivery channel such as the token file (`escalation.token_file_path`). Operators who need the file channel should treat it as agent-readable and prefer `stderr` or `webhook` to an operator-controlled endpoint.
 
-### Fixed
+#### Fixed
 - `packages/gateway/tests/gateway.test.ts` ("should handle escalation flow ...") rewritten into a negative-control plus positive-path test: it asserts the escalate response carries no `token` field, that an approval attempt built only from the fields the agent actually received fails and does not forward the original call, and that approval succeeds only with the raw token recovered from captured stderr output. Both the no-inline-token and cannot-self-approve assertions were RED against the pre-fix code (the pre-fix self-approval attempt actually succeeded, using the token straight out of the agent's own response).
 
-## [Unreleased] -- 2026-07-10 (SAN-873)
+### 2026-07-10 (SAN-873)
 
-### Fixed
+#### Fixed
 - `@sanna-ai/core`: the receipt-schema verifier is now self-contained -- the schema is bundled into `dist` at build time instead of being read from disk at runtime. `verifyReceipt` previously returned `valid=false` for ALL receipts, valid or not, in any published install: `getAjvValidator` (`packages/core/src/verifier.ts`) loaded `receipt.schema.json` via `readFileSync` from a path relative to the running module (`../../../spec/schemas/receipt.schema.json`), which only resolves inside this repo tree -- the `spec` git submodule is not shipped in the npm tarball (`packages/core/package.json` `files` lists only `dist`, `README.md`, `LICENSE`). The CJS build additionally failed before reaching `readFileSync`: tsup shims `import.meta` as `{}` for CJS output, so `import.meta.url` was `undefined` and `fileURLToPath(undefined)` threw. Both are fixed: `verifier.ts` now imports the schema directly (`import receiptSchema from "../../../spec/schemas/receipt.schema.json"`), which tsup/esbuild inlines into both `dist/index.js` and `dist/index.cjs` at build time, and the now-unused `readFileSync`/`resolve`/`dirname`/`fileURLToPath` imports were removed. `verifyReceipt` now works from installed packages via ESM and CJS, on any Node version, with no runtime filesystem read -- and still enforces the schema (compiles the same `allOf` conditional-rules slice as before; nothing about what the schema validates has changed).
 
-### Added
+#### Added
 - `packages/core/tests/san873-packaged-verifier.test.ts` (new): a regression test that can only observe this class of defect -- it packs the built `@sanna-ai/core` dist with `npm pack`, installs the tarball OFFLINE into a fresh temp directory outside the repo tree, and drives `verifyReceipt` from spawned ESM and CJS consumer scripts that `import`/`require("@sanna-ai/core")` like a real downstream consumer. Asserts a freshly signed valid receipt verifies `true` with no schema-load error (both module systems), and a positive control: a receipt that satisfies the `if` but violates the `then` of allOf rule `CFC-A` (`enforcement.halt_reason` present requires `enforcement.action="halted"`, spec Section 4.6) is rejected with a genuine ajv/schema-validation error -- proving the bundled schema is real and enforcing, not an empty or permissive stand-in.
 
 ### Chore
 - `.gitignore`: added `.claude/worktrees/` -- leftover embedded git worktree directories from agent sessions were untracked but not previously ignored.
 
-## [Unreleased] -- 2026-07-09 (SAN-871)
+### 2026-07-09 (SAN-871)
 
-### Security
+#### Security
 - `@sanna-ai/core`: `signReceipt` now shares the proto-safe canonicalizer with `verifyReceipt`, completing SAN-818. SAN-818 fixed the `__proto__` canonical-JSON signature-integrity defect only in `packages/core/src/hashing.ts` (`normalizeFloats`); it left a local `sanitizeForSigning` function in `packages/core/src/receipt.ts` that shadowed the proto-safe one exported from `crypto.ts` and still used the proto-unsafe `result[k] = ...` bracket-assignment accumulation pattern. `signReceipt` used that local function while `verifyReceipt` used the proto-safe one, so a receipt whose content legitimately contained a `__proto__` own-key was signed over bytes that dropped `__proto__` but verified over bytes that kept it, causing self-verification of such a receipt to fail. `receipt.ts` now imports `sanitizeForSigning` from `crypto.ts` (the same proto-safe `normalizeFloats` alias `verifier.ts`, `constitution.ts`, and `aarm.ts` already use) instead of defining its own; the local function was deleted. Receipts whose content contains a `__proto__` own-key are now signed and verified consistently. No fingerprint or signature bytes change for receipts without a `__proto__` own-key.
 
-### Added
+#### Added
 - `packages/core/tests/san871-sign-verify-proto.test.ts` (new): a negative control proving sign bytes and verify bytes agreed for a `__proto__`-bearing receipt only after the fix (both the low-level byte reconstruction and the full `verifyReceipt` path), plus a tamper-in-transit guard proving `verifyReceipt` still rejects a `__proto__` injected into a receipt's `inputs` after signing (guards the pre-existing SAN-818 verify-side fix against regression).
 
-## [Unreleased] -- 2026-07-09 (SAN-863)
+### 2026-07-09 (SAN-863)
 
-### Changed
+#### Changed
 - `@sanna-ai/core`: `invariants_scope` is now DERIVED from observed execution instead of defaulting to `"full"` when a caller omits it. Assurance metadata must reflect what actually ran, not the most flattering value; a receipt that omitted `invariants_scope` previously claimed full invariant coverage even when a declared invariant never executed. `generateReceipt` (`packages/core/src/receipt.ts`) now computes the emitted scope from the `checks` array: every invariant declared by the constitution must have produced an executed check entry (status not in the not-evaluated set) or the claim is downgraded to `"limited"`. A caller-supplied scope other than `"full"` (for example `"authority_only"` or `"none"`) is still honored unchanged -- it is never upgraded, since those values already understate coverage. `sannaObserve` (`packages/core/src/middleware.ts`) now passes the constitution's declared invariant IDs through so the derivation uses the true declared set rather than a proxy; the gateway and MCP server call sites are unchanged and continue to rely on the proxy (the invariant IDs present in the emitted checks), matching the equivalent Python SDK surfaces.
 - TS's not-evaluated status set is wider than Python's: in addition to `NOT_CHECKED` and `ERRORED`, the built-in invariant runners in `packages/core/src/invariants.ts` also emit `UNKNOWN_TYPE` (the invariant's rule could not be classified) and `UNSAFE_PATTERN` (a regex pattern was rejected before evaluation as a ReDoS guard) -- both mean the declared rule did not run and are treated as not-evaluated for coverage purposes. This does not change enforcement outcomes; whether a check ran (coverage) and what it decided (pass/fail) remain independent questions.
 
-### Added
+#### Added
 - When `invariants_scope` is downgraded to `"limited"`, the receipt now carries a `com.sanna.coverage` extension (`extensions["com.sanna.coverage"]`) with `invariants_declared`, `invariants_executed`, and a `skipped` list of `{id, reason}` entries (`reason` is the observed status, or `"DROPPED"` if the invariant never produced a check entry at all). This extension participates in the receipt fingerprint and signature like any other extension field.
 - `packages/core/tests/san863-invariants-scope.test.ts` (new): covers the derivation directly -- unrecognized invariants, invariants that never reach the checks array, explicit `null` vs `undefined` status handling, a caller-declared `"full"` being downgraded when execution does not support it, a caller-declared `"authority_only"` being honored unchanged in both directions, the zero-declared-invariants case, C1-C5 coherence checks not affecting coverage, fingerprint/signature self-consistency for both the `"full"` and `"limited"` shapes, and a negative control that no code path emits `"full"` while invariants are missing.
 - `packages/core/tests/middleware.test.ts`: new `SAN-863` describe block drives the derivation end-to-end through `sannaObserve` with a real constitution, proving the declared-invariant-ID wiring from the resolved constitution through to the emitted `invariants_scope` and coverage extension.
 
-### Security
+#### Security
 - Because `invariants_scope` and any new `com.sanna.coverage` extension participate in the fingerprint (`computeFingerprintInput`, fields 12 and 16), **receipt fingerprints change** for any caller whose checks previously included a declared invariant that did not actually execute. This is expected and correct: those receipts were previously claiming a coverage guarantee the SDK could not back up. Fingerprints computed by prior versions of the SDK for such receipts are not comparable to fingerprints computed by this version. Receipts where every declared invariant executed, or where the caller declares a non-`"full"` scope explicitly (interceptors, gateway authority-only paths), are unaffected.
 
-## [Unreleased] -- 2026-07-09 (SAN-848)
+### 2026-07-09 (SAN-848)
 
-### Fixed
+#### Fixed
 - `@sanna-ai/gateway`: the Receipt Triad is now embedded at `extensions["com.sanna.gateway"].receipt_triad` instead of a top-level `receipt_triad` property. The canonical `receipt.schema.json` has `additionalProperties: false` at the top level and does not declare `receipt_triad` there, so every gateway-emitted receipt previously failed full JSON-schema validation. This also corrects `action_hash`, which used to hash the real downstream tool result -- a semantic contradiction of the gateway-boundary definition (the gateway is a proxy and cannot attest to what the downstream server actually executed). `action_hash` now equals `input_hash` with `context_limitation: "gateway_boundary"`, matching Python's `sanna.gateway.receipt_v2.compute_receipt_triad` / `sanna.gateway.server._generate_receipt`.
 - `computeActionHash` removed from `@sanna-ai/gateway` (packages/gateway/src/receipt-v2.ts, re-exported from index.ts) -- its only callers were the three triad-construction sites in `gateway.ts`, all of which now derive `action_hash` from `input_hash` directly. `buildReceiptTriad` no longer takes an `action_hash` parameter; it derives `action_hash` and sets `context_limitation: "gateway_boundary"` internally.
 
-### Security
+#### Security
 - Because the triad now lives inside `extensions`, which participates in the receipt fingerprint (`packages/core/src/receipt.ts` `computeFingerprintInput`), **gateway receipt fingerprints change** relative to prior `@sanna-ai/gateway` versions for the same logical tool call. This is expected: the triad is now actually covered by the cryptographic fingerprint and signature it previously was not. Fingerprints computed by prior versions of the SDK for gateway receipts are not comparable to fingerprints computed by this version.
 
-### Added
+#### Added
 - `packages/gateway/tests/san848-receipt-triad-placement.test.ts` (new): drives real allow/halt/escalate tool calls through a signed gateway and asserts (1) the triad lives at `extensions["com.sanna.gateway"].receipt_triad` with `action_hash === input_hash` and `context_limitation === "gateway_boundary"`, and the old top-level `receipt_triad` property is absent; (2) each receipt's fingerprint recomputes to its own stated `full_fingerprint`/`receipt_fingerprint` and its signature independently verifies (self-consistency, allow + halt + escalate); (3) each receipt passes the COMPLETE canonical `receipt.schema.json` (not just the `allOf` conditional slice `packages/core/src/verifier.ts` compiles) via a dedicated Ajv instance, with a negative control proving a reintroduced top-level `receipt_triad` property fails `additionalProperties: false`; (4) a redaction-enabled receipt still passes its own fingerprint recomputation.
 
 ### Known Issues (discovered during SAN-848, not fixed here -- follow-up needed)
@@ -128,20 +129,20 @@ this checkout.
 
 ---
 
-## [Unreleased] -- 2026-06-18 (SAN-818)
+### 2026-06-18 (SAN-818)
 
-### Security
+#### Security
 - `@sanna-ai/core` hashing: `__proto__` (and any prototype-setter) keys are now included in canonical hashing and signing instead of being silently dropped — fixes a signature/fingerprint bypass and restores cross-SDK parity with the Python SDK (SAN-818). Objects with a `__proto__` own data property (e.g. from `JSON.parse`) are now faithfully canonicalized; fingerprints of objects without `__proto__` are byte-identical to the previous behavior.
 
 ---
 
-## [Unreleased] -- 2026-06-10 (SAN-803)
+### 2026-06-10 (SAN-803)
 
-### Added
+#### Added
 - `docs/ts-sdk-reference.md` -- TypeScript SDK reference (structural twin of the Python pair, TS-derived behavior including the interceptor behavior matrix with exact thrown types per surface and a confirmed no-reasoning-gate statement for sannaObserve).
 - `docs/cookbook.md` -- TypeScript SDK cookbook (delta recipes: subprocess and fetch interceptors, custom invariant evaluator, drift report, evidence bundle, CloudHTTPSink delivery to Sanna Cloud).
 
-### Fixed
+#### Fixed
 - README hero: "the gateway surface enforces governance pre-execution" corrected to "the gateway and interceptor surfaces enforce governance pre-execution" (packages/core/src/index.ts lines 201-207 ship patchChildProcess + patchFetch).
 - README hero verb agreement; CLI Reference table completed (12 -> 17 commands: approve, bundle-create, bundle-verify, generate, verify-aarm).
 
