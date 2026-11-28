@@ -69,6 +69,7 @@ describe("sanna-verify bin (verify-only entry)", () => {
   let otherPubPath: string;
   let tamperedPath: string;
   let unsignedPath: string;
+  let duplicatePath: string;
 
   beforeAll(() => {
     if (!existsSync(binPath)) {
@@ -109,7 +110,14 @@ describe("sanna-verify bin (verify-only entry)", () => {
     writeFileSync(tamperedPath, JSON.stringify(tampered, null, 2));
 
     unsignedPath = join(work, "unsigned.json");
-    writeFileSync(unsignedPath, JSON.stringify(generateReceipt(params), null, 2));
+    const unsignedText = JSON.stringify(generateReceipt(params), null, 2);
+    writeFileSync(unsignedPath, unsignedText);
+
+    // Neutral unsigned receipt repeating nested members with identical values.
+    const dup = unsignedText.replace('"query": "q",', '"query": "q",\n    "query": "q",');
+    if (dup === unsignedText) throw new Error("duplicate-member fixture was not constructed");
+    duplicatePath = join(work, "duplicate-member.json");
+    writeFileSync(duplicatePath, dup);
 
     writeFileSync(join(work, "trace.json"), JSON.stringify({ correlation_id: "t", inputs: {}, outputs: {} }));
   }, 30000);
@@ -196,6 +204,24 @@ describe("sanna-verify bin (verify-only entry)", () => {
     }
     const missing = verify([join(work, "absent.json"), "--strict", "--public-key", pubPath, "--format", "json"]);
     expect(missing.status).not.toBe(0);
+  }, 30000);
+
+  it("rejects a duplicate JSON object member name before verification, like `sanna verify`", () => {
+    for (const args of [
+      [duplicatePath, "--format", "json"],
+      [duplicatePath],
+      [duplicatePath, "--strict", "--public-key", pubPath, "--format", "json"],
+    ]) {
+      const dedicated = verify(args);
+      expect(dedicated.status, dedicated.stdout + dedicated.stderr).toBe(1);
+      expect(dedicated.stdout).toBe("");
+      expect(dedicated.stderr).toContain("Error: Invalid JSON in receipt:");
+      expect(dedicated.stderr).toContain("Duplicate object member name");
+      const general = run(generalBinPath, ["verify", ...args]);
+      expect(general.status).toBe(dedicated.status);
+      expect(general.stdout).toBe(dedicated.stdout);
+      expect(general.stderr).toContain("Duplicate object member name");
+    }
   }, 30000);
 
   it("matches `sanna verify` output and exit status exactly", () => {

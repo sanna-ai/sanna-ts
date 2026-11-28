@@ -18,6 +18,7 @@ import type {
   ReceiptRevisionLinkage,
 } from "@sanna-ai/core";
 import type { KeyObject } from "node:crypto";
+import { parseReceiptJson } from "../receipt-json.js";
 
 function toList(v: string | string[] | undefined): string[] {
   if (v === undefined) return [];
@@ -74,7 +75,8 @@ export async function runVerify(
 ): Promise<void> {
   let receipt: Record<string, unknown>;
   try {
-    receipt = JSON.parse(readFileSync(file, "utf-8")) as Record<string, unknown>;
+    // Rejects duplicate object member names (any depth) before verification.
+    receipt = parseReceiptJson(readFileSync(file, "utf-8")) as Record<string, unknown>;
   } catch (e) {
     console.error(`Error: Invalid JSON in receipt: ${e}`);
     process.exitCode = 1;

@@ -5,6 +5,8 @@ Format: Keep a Changelog. Versioning: Semantic Versioning.
 
 ## [1.6.0] -- Unreleased
 
+The 1.6.0 rollout covers the isolated, strict single-receipt verifier. Its CLI rejects duplicate JSON member names before verifying a receipt. Keep writer deployments on their current versions. Other SDK changes below have separate rollout gates.
+
 ### Verification and runtime
 
 - Strict bundle verification authenticates embedded exact approvals, evaluates the approver against configured trust and reports shared keys and revision linkage. AARM R5 reports the number of authenticated and unsigned receipts.
