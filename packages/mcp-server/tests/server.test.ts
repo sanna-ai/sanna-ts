@@ -1552,7 +1552,9 @@ describe("receipt → exact revision → approval chain", () => {
     const { client, cleanup } = await createTestClient(config);
     try {
       const result = await client.callTool({ name: "sanna_check_constitution_approval", arguments: args });
-      return { ...JSON.parse((result.content as any)[0].text), isError: (result as any).isError };
+      const message = (result.content as any)[0].text;
+      if (result.isError) return { isError: true, message };
+      return { ...JSON.parse(message), isError: result.isError };
     } finally {
       await cleanup();
     }
@@ -1782,8 +1784,12 @@ describe("receipt → exact revision → approval chain", () => {
 
   it("rejects malformed receipt_json cleanly", async () => {
     const fx = chainFixture();
-    expect((await checkWith({}, { ...fx.args, receipt_json: "{not json" })).isError).toBe(true);
-    expect((await checkWith({}, { ...fx.args, receipt_json: "[1]" })).isError).toBe(true);
+    expect(await checkWith({}, { ...fx.args, receipt_json: "{not json" })).toEqual({
+      isError: true, message: "Invalid JSON in receipt_json",
+    });
+    expect(await checkWith({}, { ...fx.args, receipt_json: "[1]" })).toEqual({
+      isError: true, message: "receipt_json must be a JSON object",
+    });
   });
 
   it("an MCP-produced receipt verifies end to end through the public CLI verify command", async () => {
