@@ -20,8 +20,7 @@
  *    diagnostics only and are never accepted by the CLI or MCP readers.
  */
 
-import { createHash, randomUUID } from "node:crypto";
-import type { KeyObject } from "node:crypto";
+import { createHash, randomUUID, KeyObject } from "node:crypto";
 
 import { canonicalize, hashObj } from "./hashing.js";
 import { sign, verify, getKeyId, assertEd25519Key, describeEd25519KeyProblem } from "./crypto.js";
@@ -777,8 +776,9 @@ export function buildReceiptConstitutionRef(
  *    and its authenticated constitution_ref names exactly the current
  *    revision (v2 scheme, trusted author key id, signature value,
  *    policy_hash) with signature_verified=true.
- *  - missing_reference: the receipt carries no author-signature reference
- *    (e.g. a historical receipt that records only document_id/policy_hash).
+ *  - missing_reference: the receipt carries no nonblank author signature
+ *    value (e.g. a historical receipt that records only document_id/
+ *    policy_hash, or key_id/scheme/signature_verified without a signature).
  *    It remains inspectable, but cannot be linked to any approved revision.
  *  - unauthenticated_reference: a reference is present but the receipt was
  *    not verified under a trusted receipt key, so it is only a claim.
@@ -828,21 +828,45 @@ export interface ReceiptRevisionLinkage {
  * trusted. Combine with verifyConstitutionApproval (which binds the sidecar
  * to the same current revision) via approvalChainVerdict.
  */
+/**
+ * Minimal local guard for the receipt-verification key. Returns a problem
+ * description, or null when the key is an Ed25519 KeyObject (public, or
+ * private from which the public key is derived). Checked before any key_id
+ * is derived so an incompatible key yields a structured result rather than
+ * an exception, and no identity is attributed to it.
+ */
+function receiptVerificationKeyProblem(key: unknown): string | null {
+  if (!(key instanceof KeyObject)) {
+    return "Trusted receipt key is not a KeyObject";
+  }
+  if (key.type !== "public" && key.type !== "private") {
+    return `Trusted receipt key must be an Ed25519 public key (got a ${key.type} key)`;
+  }
+  if (key.asymmetricKeyType !== "ed25519") {
+    return `Trusted receipt key must be an Ed25519 key (got ${key.asymmetricKeyType ?? "unknown"})`;
+  }
+  return null;
+}
+
 export function verifyReceiptRevisionLinkage(
   receipt: unknown,
   constitution: Constitution,
   trustedAuthorKey: KeyObject,
   trustedReceiptKey?: KeyObject | null,
 ): ReceiptRevisionLinkage {
+  const receiptKeyProblem = trustedReceiptKey ? receiptVerificationKeyProblem(trustedReceiptKey) : null;
+  const receiptKey = trustedReceiptKey && !receiptKeyProblem ? trustedReceiptKey : null;
   const out: ReceiptRevisionLinkage = {
     verdict: "not_evaluated",
     linked: false,
     receipt_signature_verified: false,
-    receipt_key_id: trustedReceiptKey ? getKeyId(trustedReceiptKey) : null,
+    receipt_key_id: receiptKey ? getKeyId(receiptKey) : null,
     reference: null,
     reference_matches_current: false,
     current_revision: null,
-    errors: [],
+    errors: receiptKeyProblem
+      ? [`${receiptKeyProblem}; the receipt cannot be authenticated and its constitution reference is unauthenticated`]
+      : [],
     warnings: [],
   };
   const finish = (verdict: ReceiptRevisionLinkageVerdict, msg?: string): ReceiptRevisionLinkage => {
@@ -855,11 +879,13 @@ export function verifyReceiptRevisionLinkage(
   if (!isPlainObject(receipt)) return finish("missing_reference", "Receipt is not a JSON object");
 
   // 1. Receipt authenticity under the trusted receipt key.
-  if (trustedReceiptKey) {
+  if (receiptKeyProblem) {
+    // Already recorded in errors; the receipt stays unauthenticated.
+  } else if (receiptKey) {
     if (!isPlainObject(receipt.receipt_signature)) {
       out.warnings.push("Receipt is unsigned; its constitution reference is unauthenticated");
     } else {
-      const v = verifyReceipt(receipt, trustedReceiptKey);
+      const v = verifyReceipt(receipt, receiptKey);
       out.receipt_signature_verified = v.valid && v.checks_performed.includes("signature");
       if (!out.receipt_signature_verified) {
         out.warnings.push(
@@ -888,22 +914,23 @@ export function verifyReceiptRevisionLinkage(
       "Receipt has no constitution_ref; it cannot be linked to an approved revision",
     );
   }
-  const hasRef =
-    (ref.signature !== undefined && ref.signature !== null) ||
-    (ref.key_id !== undefined && ref.key_id !== null) ||
-    (ref.scheme !== undefined && ref.scheme !== null) ||
-    (ref.signature_verified !== undefined && ref.signature_verified !== null);
+  // Only an actual author signature value identifies an exact revision.
+  // key_id / scheme / signature_verified without a signature (schema-
+  // permitted on historical receipts) name no revision and are not a
+  // reference to compare against.
+  const signaturePresent =
+    typeof ref.signature === "string" && normalizeSignatureValue(ref.signature) !== "";
   out.reference = {
     policy_hash: ref.policy_hash ?? null,
     key_id: ref.key_id ?? null,
     scheme: ref.scheme ?? null,
-    signature_present: typeof ref.signature === "string" && ref.signature !== "",
+    signature_present: signaturePresent,
     signature_verified: ref.signature_verified ?? null,
   };
-  if (!hasRef) {
+  if (!signaturePresent) {
     return finish(
       "missing_reference",
-      "Receipt constitution_ref records only document_id/policy_hash, which does not identify an exact " +
+      "Receipt constitution_ref carries no author signature value, so it does not identify an exact " +
         "author-signed revision. Historical linkage to an approved revision cannot be established.",
     );
   }

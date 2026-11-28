@@ -323,13 +323,20 @@ export interface Enforcement {
 export interface ConstitutionRef {
   document_id: string;
   policy_hash: string;
-  version?: string;
-  source?: string;
-  approved_by?: string | string[];
-  approval_date?: string;
-  approval_method?: string;
-  signature_verified?: boolean;
-  scheme?: string;
+  version?: string | null;
+  source?: string | null;
+  approved_by?: string | string[] | null;
+  approval_date?: string | null;
+  approval_method?: string | null;
+  /** Author signature value; only a nonblank value identifies an exact revision. */
+  signature?: string | null;
+  /** 64-char lowercase hex key id of the author key. */
+  key_id?: string | null;
+  signed_by?: string | null;
+  signed_at?: string | null;
+  scheme?: "constitution_sig_v1" | "constitution_sig_v2" | null;
+  /** true/false when verification was attempted, null when not attempted, "no_signature" when unsigned. */
+  signature_verified?: boolean | "no_signature" | null;
   constitution_approval?: unknown;
 }
 
