@@ -9,16 +9,17 @@
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import type { ChildProcess, SpawnSyncReturns } from "node:child_process";
-import { randomUUID, createPrivateKey } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
-import type { ReceiptSink, Constitution, Receipt } from "../types.js";
+import type { ReceiptSink, Constitution } from "../types.js";
 import { hashObj, hashContent, EMPTY_HASH } from "../hashing.js";
-import { generateReceipt, signReceipt } from "../receipt.js";
-import { generateManifest, getSuppressedPatterns } from "../manifest.js";
+import { generateReceipt } from "../receipt.js";
+import { getSuppressedPatterns } from "../manifest.js";
 import { evaluateCliAuthority, checkCliInvariants } from "./cli-authority.js";
 import { redactAttemptedField } from "../anomaly.js";
-import { applyRedaction } from "../redaction.js";
 import type { RedactionConfig } from "../redaction.js";
+import { buildCallReceipt, emitSessionManifest, persistReceipt, prepareStartup } from "./interceptor-evidence.js";
+import type { ReceiptSigning } from "./interceptor-evidence.js";
 
 // ── Types ────────────────────────────────────────────────────────────
 
@@ -46,6 +47,7 @@ interface InterceptorState {
   inIntercept: boolean;
   manifestFullFingerprint: string | null;
   suppressedPatterns: Set<string>;
+  signing: ReceiptSigning;
 }
 
 // ── State ────────────────────────────────────────────────────────────
@@ -59,9 +61,13 @@ const _state: InterceptorState = {
   inIntercept: false,
   manifestFullFingerprint: null,
   suppressedPatterns: new Set(),
+  signing: null,
 };
 
 let _agentSessionId: string | null = null;
+let _starting: Promise<void> | null = null;
+
+const LOG_LABEL = "sanna CLI interceptor";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore — import.meta.url is ESM-only; CJS build uses __filename fallback
@@ -199,10 +205,12 @@ function emitReceipt(params: {
   if (_agentSessionId === null) {
     _agentSessionId = randomUUID();
   }
-  let receipt = generateReceipt({
+  const call = {
+    subject: { binary: params.binary }, argsKey: "argv" as const, args: params.argv,
+    outputs: { exit_code: params.exitCode }, quoted: params.binary, quotedIsArgs: false,
+  };
+  const receipt = buildCallReceipt(opts, call, {
     correlation_id: randomUUID(),
-    inputs: { binary: params.binary, argv: params.argv, agent_id: opts.agentId },
-    outputs: { exit_code: params.exitCode },
     checks: [],
     enforcement: {
       action: enforcementAction,
@@ -219,20 +227,10 @@ function emitReceipt(params: {
     reasoning_hash: params.reasoningHash,
     action_hash: params.actionHash,
     assurance: "partial", // spec 7.3: authority-only interceptor, reasoning not evaluated
-    content_mode: opts.contentMode ?? null,
-    workflow_id: opts.workflowId ?? null,
-    parent_receipts: opts.parentFingerprint ? [opts.parentFingerprint] : null,
     agent_identity: { agent_session_id: _agentSessionId },
-  }) as unknown as Record<string, unknown>;
-
-  if (opts.redactionConfig?.enabled) {
-    const [redactedReceipt] = applyRedaction(receipt, opts.redactionConfig);
-    receipt = redactedReceipt;
-    receipt.content_mode = "redacted";
-    receipt.content_mode_source = "local_config";
-  }
-
-  _state.sink!.store(receipt as unknown as Receipt).catch(() => {});
+  });
+  // The sink receives the (signed) receipt synchronously; never throws.
+  void persistReceipt(_state.sink!, receipt, _state.signing, LOG_LABEL);
 }
 
 function shouldExecute(decision: string): boolean {
@@ -723,13 +721,42 @@ function patchedFork(
 
 // ── Public API ───────────────────────────────────────────────────────
 
+/**
+ * Patch node:child_process. A configured signingKey must be a usable Ed25519
+ * private key (any mode). The SAN-209 session_manifest is persisted before
+ * any patch is installed; in enforce / default mode its generation and sink
+ * acknowledgement are required, otherwise startup rejects with nothing
+ * patched. See interceptor-evidence.ts for the evidence contract.
+ */
 export async function patchChildProcess(options: PatchOptions): Promise<void> {
   if (_state.active) return;
+  if (_starting) return _starting;
+  _starting = _startChildProcessInterceptor(options).finally(() => {
+    _starting = null;
+  });
+  return _starting;
+}
+
+async function _startChildProcessInterceptor(options: PatchOptions): Promise<void> {
+  const signing = prepareStartup(options.contentMode, options.signingKey, options.agentId, LOG_LABEL);
 
   const { loadConstitution } = await import("../constitution.js");
-  _state.constitution = loadConstitution(options.constitutionPath);
+  const constitution = loadConstitution(options.constitutionPath);
+
+  const manifestFingerprint = await emitSessionManifest({
+    constitution, surface: "cli_interceptor", sink: options.sink, signing,
+    mode: options.mode, contentMode: options.contentMode, label: LOG_LABEL,
+  });
+
+  _state.constitution = constitution;
   _state.sink = options.sink;
   _state.options = options;
+  _state.signing = signing;
+  // SAN-397 / SAN-487: anomaly tracking only against an accepted manifest;
+  // enforcement state is sourced from the constitution, not the (possibly
+  // content-mode-treated) manifest extension.
+  _state.manifestFullFingerprint = manifestFingerprint;
+  _state.suppressedPatterns = manifestFingerprint ? getSuppressedPatterns(constitution, "cli") : new Set();
 
   const cp = _require("node:child_process");
 
@@ -750,25 +777,6 @@ export async function patchChildProcess(options: PatchOptions): Promise<void> {
   cp.fork = patchedFork;
 
   _state.active = true;
-
-  // SAN-209: emit per-surface session_manifest receipt for the CLI surface
-  try {
-    _emitCliSessionManifest();
-  } catch (exc) {
-    if (options.mode === "enforce" || options.mode === undefined) {
-      _state.active = false;
-      unpatchChildProcess();
-      throw new Error(
-        `sanna CLI interceptor: failed to emit session_manifest in enforce ` +
-        `mode; refusing to start. Cause: ${exc instanceof Error ? exc.message : exc}`
-      );
-    } else {
-      console.warn(
-        `sanna CLI interceptor: session_manifest emission failed in ` +
-        `${options.mode} mode; continuing. Cause: ${exc instanceof Error ? exc.message : exc}`
-      );
-    }
-  }
 }
 
 export function unpatchChildProcess(): void {
@@ -792,72 +800,7 @@ export function unpatchChildProcess(): void {
   _state.active = false;
   _state.manifestFullFingerprint = null;
   _state.suppressedPatterns = new Set();
-}
-
-function _emitCliSessionManifest(): void {
-  if (_state.constitution === null || _state.sink === null || _state.options === null) {
-    throw new Error("CLI manifest emission requires constitution + sink + options");
-  }
-
-  const constitution = _state.constitution;
-  const sink = _state.sink;
-  const contentMode = _state.options.contentMode;
-  const signingKey = _state.options.signingKey;
-  const agentId = _state.options.agentId;
-
-  // SAN-487: source enforcement state directly from constitution. Do NOT read
-  // from manifestExt -- that's subject to contentMode redaction. Population
-  // happens BEFORE generateManifest so the cache is populated even if
-  // manifest generation fails.
-  _state.suppressedPatterns = getSuppressedPatterns(constitution, "cli");
-
-  let manifestExt: Record<string, unknown>;
-  let statusOverride: "PASS" | "FAIL" = "PASS";
-  try {
-    manifestExt = generateManifest(
-      constitution,
-      undefined,
-      ["cli"],
-      contentMode,
-    ) as unknown as Record<string, unknown>;
-  } catch {
-    statusOverride = "FAIL";
-    manifestExt = { version: "0.1", composition_basis: "static", surfaces: {} };
-  }
-
-  const correlationId = `manifest-cli-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-
-  const receipt = generateReceipt({
-    correlation_id: correlationId,
-    inputs: { query: "session_manifest" },
-    outputs: { response: "" },
-    checks: [],
-    status: statusOverride,
-    enforcementSurface: "cli_interceptor",
-    invariantsScope: "none",
-    event_type: "session_manifest",
-    extensions: { "com.sanna.manifest": manifestExt },
-    content_mode: contentMode ?? null,
-    content_mode_source: contentMode ? "local_config" : null,
-  }) as Record<string, unknown>;
-
-  // SAN-397: capture fingerprint for anomaly emission (suppressedPatterns set above)
-  _state.manifestFullFingerprint = receipt.full_fingerprint as string;
-
-  let finalReceipt: Record<string, unknown> = receipt;
-  if (signingKey) {
-    try {
-      const keyObject = createPrivateKey({ key: signingKey, format: "pem" });
-      finalReceipt = signReceipt(receipt, keyObject, agentId) as unknown as Record<string, unknown>;
-    } catch {
-      // Key conversion failure -- emit unsigned rather than drop the manifest
-    }
-  }
-
-  const result = sink.store(finalReceipt as unknown as Receipt);
-  if (result instanceof Promise) {
-    result.catch((exc) => { throw exc; });
-  }
+  _state.signing = null;
 }
 
 // ── SAN-397: CLI anomaly emission ────────────────────────────────────
@@ -899,19 +842,7 @@ function _emitCliInvocationAnomaly(binary: string): void {
     agent_identity: { agent_session_id: _agentSessionId },
   }) as Record<string, unknown>;
 
-  let finalReceipt: Record<string, unknown> = receipt;
-  if (opts.signingKey) {
-    try {
-      const keyObject = createPrivateKey({ key: opts.signingKey, format: "pem" });
-      finalReceipt = signReceipt(receipt, keyObject, opts.agentId) as unknown as Record<string, unknown>;
-    } catch {
-      // Key conversion failure -- emit unsigned
-    }
-  }
-
-  _state.sink!.store(finalReceipt as unknown as Receipt).catch((err) => {
-    console.error(`cli_invocation_anomaly persist failed: ${err}`);
-  });
+  void persistReceipt(_state.sink!, receipt, _state.signing, `${LOG_LABEL} (cli_invocation_anomaly)`);
 }
 
 function _checkAndEmitCliAnomaly(binary: string): boolean {

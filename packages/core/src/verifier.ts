@@ -480,6 +480,64 @@ function isExactContentOmission(value: unknown): boolean {
   );
 }
 
+/** Ordinary call events per interceptor surface (hashes_only omission scope). */
+const INTERCEPTOR_CALL_EVENTS = new Map<unknown, ReadonlySet<unknown>>([
+  ["cli_interceptor", new Set(["cli_invocation_allowed", "cli_invocation_halted", "cli_invocation_escalated"])],
+  ["http_interceptor", new Set(["api_invocation_allowed", "api_invocation_halted", "api_invocation_escalated"])],
+]);
+
+/**
+ * hashes_only interceptor call receipts (spec 2.14), recognized only through
+ * the exact declaration at extensions["com.sanna.interceptor"].content_omission
+ * (fingerprint-bound). It applies to a content_mode='hashes_only' ordinary
+ * call event of the matching cli_interceptor / http_interceptor surface with
+ * empty inputs/outputs and 64-hex context_hash/output_hash; there the content
+ * rehash is skipped (`declared`). A malformed or misplaced declaration is an
+ * error; receipts without one keep the normal rehash.
+ */
+function checkInterceptorContentOmission(receipt: Record<string, unknown>): {
+  declared: boolean;
+  errors: string[];
+} {
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  const extensions = receipt.extensions;
+  const ns = isObj(extensions) ? extensions["com.sanna.interceptor"] : undefined;
+  if (!isObj(ns) || !Object.prototype.hasOwnProperty.call(ns, "content_omission")) {
+    return { declared: false, errors: [] };
+  }
+  if (!isExactContentOmission(ns.content_omission)) {
+    return {
+      declared: false,
+      errors: [
+        "HASHES_ONLY_OMISSION_DECLARATION_MALFORMED: " +
+          "extensions['com.sanna.interceptor'].content_omission must be exactly " +
+          "{content_mode: 'hashes_only', omitted_paths: ['inputs', 'outputs'], " +
+          "retained_digests: ['context_hash', 'output_hash'], independently_rehashable: false}",
+      ],
+    };
+  }
+  const isEmpty = (v: unknown) => isObj(v) && Object.keys(v).length === 0;
+  const isDigest = (v: unknown) => typeof v === "string" && HEX64_RE.test(v);
+  const applicable =
+    receipt.content_mode === "hashes_only" &&
+    INTERCEPTOR_CALL_EVENTS.get(receipt.enforcement_surface)?.has(receipt.event_type) === true &&
+    isEmpty(receipt.inputs) && isEmpty(receipt.outputs) &&
+    isDigest(receipt.context_hash) && isDigest(receipt.output_hash);
+  if (!applicable) {
+    return {
+      declared: false,
+      errors: [
+        "HASHES_ONLY_OMISSION_DECLARATION_MISMATCH: extensions['com.sanna.interceptor']." +
+          "content_omission is declared but the receipt is not a content_mode='hashes_only' " +
+          "cli_invocation_* / api_invocation_* call of the matching interceptor surface with " +
+          "empty inputs/outputs and 64-hex context_hash/output_hash",
+      ],
+    };
+  }
+  return { declared: true, errors: [] };
+}
+
 /**
  * Attribute a hashes_only content omission to the emitter (spec 2.14).
  * Mirrors Python verify._check_hashes_only_attribution.
@@ -1082,8 +1140,10 @@ export function verifyReceipt(
   // one canonical profile (spec §3.1 first; legacy TS order only when
   // relevant). A stripped hashes_only receipt has no content to rehash.
   const hashesOnly = classifyGatewayHashesOnly(receipt);
+  const interceptorOmission = checkInterceptorContentOmission(receipt);
+  const skipRehash = hashesOnly.stripped || interceptorOmission.declared;
   const evidence = evaluateReceiptEvidence(receipt, publicKey, {
-    checkContentHashes: !hashesOnly.stripped,
+    checkContentHashes: !skipRehash,
   });
 
   // 2. Signature verification
@@ -1105,7 +1165,16 @@ export function verifyReceipt(
   checksPerformed.push("content_hashes");
   record("content_hashes", hashesOnly.errors);
   warnings.push(...hashesOnly.warnings);
-  if (!hashesOnly.stripped) {
+  record("content_hashes", interceptorOmission.errors);
+  if (interceptorOmission.declared) {
+    warnings.push(
+      "HASHES_ONLY_OMISSION_DECLARED: content omission declared by the fingerprint-bound " +
+        "extensions['com.sanna.interceptor'].content_omission; content rehash skipped -- " +
+        "context_hash/output_hash are covered by the fingerprint" +
+        (signatureVerified ? " and the verified receipt signature" : " only (no receipt signature verified)"),
+    );
+  }
+  if (!skipRehash) {
     record("content_hashes", evidence.contentHashErrors);
   }
   if (evidence.profile === LEGACY_RECEIPT_CANONICAL_PROFILE) {
