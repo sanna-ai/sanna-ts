@@ -1,23 +1,26 @@
 # @sanna-ai/gateway
 
-MCP enforcement proxy for the [Sanna protocol](https://github.com/sanna-ai/sanna-ts).
+The gateway evaluates policy before forwarding Model Context Protocol (MCP)
+tool calls and generates governance receipts.
 
-## Usage
+## Start the gateway
 
-Typically driven via the `sanna gateway` command from `@sanna-ai/cli`:
+Use the general CLI with a positional configuration path.
 
-```
-sanna gateway <config>
-```
-
-Or invoked directly:
-
-```
-sanna-gateway --config <config>
+```bash
+sanna gateway gateway.yaml
 ```
 
-For full usage see the
-[repository README](https://github.com/sanna-ai/sanna-ts#readme).
+Use `--config` with the gateway executable.
+
+```bash
+sanna-gateway --config gateway.yaml
+```
+
+See the [gateway configuration example](https://github.com/sanna-ai/sanna-ts#run-the-mcp-enforcement-gateway).
+Keep the writer on its current version until the rollout's receipt readers
+accept both historical and 1.6.0 receipts. Use the
+[locked 1.6.0 reader](https://github.com/sanna-ai/sanna-ts#install-and-test-the-160-receipt-reader) for that verification.
 
 ## Policy authentication at startup
 
@@ -27,7 +30,7 @@ constitution has a `constitution_sig_v2` author signature that verifies under
 the operator-configured `constitution.public_key_path`:
 
 ```bash
-sanna sign constitution.yaml --private-key <author-key>
+sanna sign constitution.yaml --private-key author-private.pem
 ```
 
 ```yaml
@@ -54,4 +57,4 @@ configured), `false` (did not verify), or `true` (with the signed `scheme`).
 
 ## License
 
-AGPL-3.0-only -- see [LICENSE](./LICENSE).
+[AGPL-3.0-only](https://github.com/sanna-ai/sanna-ts/blob/98b009a7b273b98ecc99636c450f31024648d79f/LICENSE).

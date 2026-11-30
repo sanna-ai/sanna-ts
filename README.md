@@ -1,8 +1,57 @@
-# Sanna — Trust Infrastructure for AI Agents
+# Sanna TypeScript SDK
 
-Sanna generates portable cryptographic receipts attesting to governance outcomes. The `sannaObserve` wrapper is post-execution detection and attestation -- the wrapped function executes before output checks run, so its side effects are not prevented; the gateway and interceptor surfaces enforce governance pre-execution and block disallowed actions before they occur. Constitution-as-code: your governance rules live in version-controlled YAML, not in a vendor dashboard.
+Sanna generates cryptographic receipts for governed actions. The gateway and
+interceptors evaluate policy before forwarding an action. The `sannaObserve`
+wrapper runs the wrapped function before it checks the output.
 
-This is the **TypeScript implementation** of [Sanna Protocol v1.5](https://github.com/sanna-ai/sanna-protocol). For the Python reference implementation, see [sanna-ai/sanna](https://github.com/sanna-ai/sanna).
+This SDK implements [Sanna Protocol v1.5](https://github.com/sanna-ai/sanna-protocol).
+The [Python SDK](https://github.com/sanna-ai/sanna) implements the same protocol.
+
+## Install and test the 1.6.0 receipt reader
+
+Install the 1.6.0 reader separately from the SDKs that write receipts. The
+1.6.0 reader verifies receipts that use the protocol's UTF-8 key order and
+supported historical TypeScript receipts that use UTF-16 key order. When it
+uses the historical order, it reports `LEGACY_UTF16_KEY_ORDER`. Test both
+formats before any writer starts emitting 1.6.0 receipts. This rollout covers
+single receipts. Use the runbook to check bundles, receipt sets, approval
+chains, and AARM reports separately.
+
+The packages require Node.js 22.0.0 or later. The locked reader install was
+tested with Node.js 22.0.0 on macOS arm64. Download the
+[1.6.0 verifier archive](https://github.com/sanna-ai/sanna/releases/download/v1.6.0/sanna-governance-verifiers-1.6.0.tar.gz) from GitHub Releases.
+Compare the downloaded archive's SHA-256 digest with the digest on the
+GitHub release page before extracting it. After extraction, compare the
+digest of `artifacts/SHA256SUMS` with the manifest digest in the trusted
+release handoff. Use the verified manifest to check the extracted files.
+Copy `package.json`, `package-lock.json`, and the three tarballs from
+`artifacts/typescript/` into a new reader directory.
+Run the following command from that directory with the reader's Node.js on
+`PATH`.
+
+```bash
+npm ci --omit=dev --ignore-scripts --engine-strict --no-audit --no-fund
+```
+
+For a local check, add that directory's `node_modules/.bin` to `PATH`. Run
+this command with a signed receipt and the trusted issuer's Ed25519 public
+key. Obtain the key independently of the receipt.
+
+```bash
+sanna-verify receipt.json --strict --public-key issuer.pub --format json
+```
+
+Accept the result only when the process exits with code `0` and stdout
+contains one JSON object with `"valid": true` and `"signature"` in
+`checks_performed`. A failed check exits nonzero. An unreadable file or
+invalid JSON can produce an error on stderr with no JSON on stdout.
+
+For service use, follow the [reader staging runbook](https://github.com/sanna-ai/sanna-ts/blob/98b009a7b273b98ecc99636c450f31024648d79f/docs/verifier-first-staging.md).
+It covers checksum verification, offline installation, the fixed broker
+command, and the service identity. A reader installation also includes writer
+APIs and the general `sanna` command. The broker and service permissions
+limit which command and files a caller can use. See the
+[TypeScript 1.6.0 release notes](https://github.com/sanna-ai/sanna-ts/releases/tag/v1.6.0).
 
 ## v1.5.0 Release Notes
 
@@ -38,23 +87,26 @@ This is the **TypeScript implementation** of [Sanna Protocol v1.5](https://githu
 
 **926 tests across 48 files** (up from 771 across 44).
 
-## Quick Start — Library Mode
+<a name="quick-start--library-mode"></a>
+
+## Generate receipts with the library
 
 ```bash
 npm install @sanna-ai/core
 npm install -g @sanna-ai/cli
 ```
 
-Set up governance (one-time):
+Create a constitution and generate its signing key. Replace `KEY_ID` with the
+key file name printed by `sanna keygen`, without its extension.
 
 ```bash
-sanna init         # Choose template, set agent name, enforcement level
+sanna init         # Choose a constitution template and set the agent name
 sanna keygen       # Generate Ed25519 keypair (~/.sanna/keys/)
 # Output:
 #   Generated Ed25519 keypair (a1b2c3d4e5f6...)
 #   Private key: /Users/you/.sanna/keys/a1b2c3d4e5f6...7890.key
 #   Public key:  /Users/you/.sanna/keys/a1b2c3d4e5f6...7890.pub
-sanna sign constitution.yaml --private-key ~/.sanna/keys/<key-id>.key
+sanna sign constitution.yaml --private-key "$HOME/.sanna/keys/KEY_ID.key"
 ```
 
 Now wrap the functions you want to govern. `sannaObserve` wraps the functions you choose — internal reasoning, prompt construction, and non-governed function calls produce no receipts.
@@ -62,6 +114,8 @@ Now wrap the functions you want to govern. `sannaObserve` wraps the functions yo
 ```typescript
 import { sannaObserve, SannaHaltError } from "@sanna-ai/core";
 import type { SannaResult } from "@sanna-ai/core";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 const myAgent = sannaObserve(
   (query: string, context: string): string => {
@@ -69,7 +123,7 @@ const myAgent = sannaObserve(
   },
   {
     constitutionPath: "constitution.yaml",
-    constitutionPublicKeyPath: "~/.sanna/keys/<key-id>.pub",  // from sanna keygen above
+    constitutionPublicKeyPath: join(homedir(), ".sanna", "keys", "KEY_ID.pub"),
   },
 );
 
@@ -93,40 +147,52 @@ try {
 }
 ```
 
-## Quick Start — Gateway Mode
+<a name="quick-start--gateway-mode"></a>
 
-No code changes to your agent. The gateway sits between your MCP client and downstream servers.
+## Run the MCP enforcement gateway
+
+The gateway sits between your Model Context Protocol (MCP) client and
+downstream servers. This is a writer setup. Create `gateway.yaml` separately
+before starting the gateway.
 
 ```bash
 npm install @sanna-ai/gateway
 npm install -g @sanna-ai/cli
 
-sanna init         # Creates constitution.yaml + gateway.yaml
+sanna init         # Creates constitution.yaml
 sanna keygen --label gateway
-sanna sign constitution.yaml --private-key ~/.sanna/keys/<key-id>.key
-sanna gateway gateway.yaml
+sanna sign constitution.yaml --private-key "$HOME/.sanna/keys/KEY_ID.key"
 ```
 
-Minimum `gateway.yaml`:
+Save this example as `gateway.yaml`. Replace `KEY_ID` with the key file name
+printed by `sanna keygen`, without its extension. Replace
+`/path/to/mcp-server.js` with the absolute path to a local Node.js MCP server
+that uses standard input and output.
 
 ```yaml
 gateway:
   constitution:
     path: ./constitution.yaml
-    public_key_path: ~/.sanna/keys/<key-id>.pub  # author key from `sanna keygen`; required when enforced
+    public_key_path: ~/.sanna/keys/KEY_ID.pub  # Trusted constitution author key
   enforcement:
     mode: enforced
     default_policy: deny
 
 downstreams:
-  - name: notion
-    command: npx
-    args: ["-y", "@notionhq/notion-mcp-server"]
-    env:
-      OPENAPI_MCP_HEADERS: "${OPENAPI_MCP_HEADERS}"
+  - name: local-tools
+    command: node
+    args: ["/path/to/mcp-server.js"]
 ```
 
-Point your MCP client (Claude Desktop, Claude Code, Cursor) at the gateway instead of directly at your downstream servers. Every tool call is now governed. The gateway governs tool calls that pass through it — only actions that cross the governance boundary produce receipts. Reasoning is captured via the explicit `_justification` parameter in tool calls, not from internal model reasoning. The gateway cannot observe LLM chain-of-thought.
+Start the gateway with the configuration file.
+
+```bash
+sanna gateway gateway.yaml
+```
+
+Configure your MCP client to connect to the gateway. The gateway evaluates
+policy and generates receipts for tool calls it receives. To include a
+justification in the receipt, pass it as `_justification` in the tool call.
 
 ```
 MCP Client (Claude Desktop / Claude Code / Cursor)
@@ -136,10 +202,10 @@ sanna-gateway
         |  1. Receive tool call
         |  2. Evaluate against constitution
         |  3. Enforce policy (allow / escalate / deny)
-        |  4. Generate signed receipt
+        |  4. Generate receipt
         |  5. Forward to downstream (if allowed)
         v  (MCP stdio)
-Downstream MCP Servers (Notion, GitHub, filesystem, etc.)
+Downstream MCP server
 ```
 
 ## Demo
@@ -170,7 +236,7 @@ This generates keys, creates a constitution, simulates a governed tool call, gen
 
 **Authority Boundaries** — `can_execute` (forward), `must_escalate` (prompt user), `cannot_execute` (deny). Policy cascade: per-tool override > server default > constitution.
 
-**Key Management** — Public keys are stored in `~/.sanna/keys/` and referenced by their key ID (SHA-256 fingerprint of the public key). For verification, pass the public key path explicitly via `--public-key` on the CLI or `constitutionPublicKeyPath` in code.
+**Key Management** — Public keys are stored in `~/.sanna/keys/` and referenced by their key ID (SHA-256 fingerprint of the public key). For receipt verification, use the trusted issuer key with `--public-key` or load it with `loadPublicKey` when calling `verifyReceipt`. Use `constitutionPublicKeyPath` to configure the author key for `sannaObserve`.
 
 ## Receipt Format
 
@@ -435,23 +501,23 @@ Six ready-to-use constitution templates for gateway deployments live in [`exampl
 
 ## CLI Reference
 
-All commands are available as `sanna <command>`:
+The general CLI uses `sanna <command>`. For strict single-receipt verification, use the separate `sanna-verify` command described in [Install and test the 1.6.0 receipt reader](#install-and-test-the-160-receipt-reader).
 
 | Command | Description |
 |---------|-------------|
 | `sanna init` | Interactive constitution generator with template selection |
 | `sanna keygen` | Generate Ed25519 keypair (`--label` for human-readable name) |
 | `sanna sign` | Sign a constitution with Ed25519 (`--private-key` required) |
-| `sanna verify` | Verify receipt integrity, signature, and provenance chain |
+| `sanna verify` | Verify a receipt file. Use `--public-key` to check its signature. Add `--strict` to require a signed receipt and full checks. |
 | `sanna verify-constitution` | Verify constitution signature (`--public-key` required) |
 | `sanna inspect` | Pretty-print receipt contents (`--json` for machine output) |
 | `sanna diff` | Unified diff of two constitution YAML files |
 | `sanna drift-report` | Fleet governance drift report (`--db`, `--window`, `--json`) |
 | `sanna demo` | Run self-contained governance demo |
-| `sanna check-config` | Validate gateway config (dry-run) |
-| `sanna gateway` | Start MCP enforcement proxy |
+| `sanna check-config` | Check the legacy gateway configuration shape |
+| `sanna gateway CONFIG_PATH` | Start the MCP enforcement proxy with a configuration file |
 | `sanna migrate` | Migrate Claude Desktop / Cursor config to gateway format |
-| `sanna approve` | Sign a constitution approval request with an Ed25519 key (`--private-key` required) |
+| `sanna approve` | Sign a constitution approval request with an Ed25519 key (requires `--private-key` and `--author-public-key`) |
 | `sanna bundle-create` | Create a self-contained evidence bundle zip from receipt, constitution, and public key |
 | `sanna bundle-verify` | Verify a self-contained evidence bundle (8-step; `--trusted-key-ids` for trust anchor) |
 | `sanna generate` | Generate a receipt from a trace data JSON file (`--signing-key` optional) |
@@ -462,8 +528,8 @@ All commands are available as `sanna <command>`:
 | Package | Description |
 |---------|-------------|
 | [`@sanna-ai/core`](packages/core/) | Constitution engine, Ed25519 crypto, receipts, coherence checks, middleware, receipt store, receipt sinks, drift analysis, evidence bundles, approval workflows, identity claims |
-| [`@sanna-ai/cli`](packages/cli/) | Command-line tools (17 commands) |
-| [`@sanna-ai/mcp-server`](packages/mcp-server/) | 10 governance tools over MCP stdio transport |
+| [`@sanna-ai/cli`](packages/cli/) | General `sanna` CLI and single-receipt `sanna-verify` command |
+| [`@sanna-ai/mcp-server`](packages/mcp-server/) | Governance tools for MCP clients, including receipt generation |
 | [`@sanna-ai/gateway`](packages/gateway/) | MCP enforcement proxy with circuit breakers, escalation, receipt chaining, content mode attestation, PII redaction, config migration |
 
 **Documentation:** [TypeScript SDK Reference](docs/ts-sdk-reference.md) — full API reference with signatures, the interceptor behavior matrix, and exact thrown types. [TypeScript SDK Cookbook](docs/cookbook.md) — delta recipes (interceptors, custom evaluators, drift, bundles, Cloud delivery).
@@ -562,38 +628,31 @@ import type {
 } from "@sanna-ai/core";
 ```
 
-## Verification
+<a name="verification"></a>
 
-Verification proves four properties:
+## Verify a receipt object in TypeScript
 
-- **Schema validation:** Receipt structure matches the expected format.
-- **Hash verification:** Content hashes match the actual inputs and outputs (tamper detection).
-- **Signature verification:** Receipt was signed by a known key (authenticity).
-- **Chain verification:** Constitution was signed, and any approvals are cryptographically bound.
-
-```bash
-# Verify receipt integrity
-sanna verify receipt.json
-
-# Verify with signature check
-sanna verify receipt.json --public-key <key-id>.pub
-
-# Verify constitution signature
-sanna verify-constitution constitution.yaml --public-key <key-id>.pub
-```
-
-Programmatic verification:
+Use [the receipt reader](#install-and-test-the-160-receipt-reader) for files.
+The reader checks the original bytes for valid UTF-8, duplicate object
+member names, and numbers JavaScript cannot represent exactly. The core
+`verifyReceipt` function receives an object you have already parsed.
+`JSON.parse` cannot preserve duplicate names or the exact text of a number.
 
 ```typescript
-import { verifyReceipt, loadPublicKey } from "@sanna-ai/core";
-import { readFileSync } from "node:fs";
+import { loadPublicKey, verifyReceipt } from "@sanna-ai/core";
 
-const receipt = JSON.parse(readFileSync("receipt.json", "utf-8"));
-const publicKey = loadPublicKey("~/.sanna/keys/<key-id>.pub");
+export function verifyParsedReceipt(receipt: Record<string, unknown>) {
+  const publicKey = loadPublicKey("issuer.pub");
+  return verifyReceipt(receipt, publicKey, { strict: true });
+}
+```
 
-const result = verifyReceipt(receipt, publicKey);
-console.log(result.valid);            // true or false
-console.log(result.checks_performed); // list of verification steps
+Check `result.valid` and confirm that `result.checks_performed` includes
+`"signature"`. To check the constitution author signature separately, use the
+author's trusted public key.
+
+```bash
+sanna verify-constitution constitution.yaml --public-key author.pub
 ```
 
 Evidence bundles package a receipt, its constitution, and public keys into a self-contained zip for auditors:
@@ -605,16 +664,14 @@ import { createBundle, verifyBundle } from "@sanna-ai/core";
 await createBundle({
   receiptPath: "receipt.json",
   constitutionPath: "constitution.yaml",
-  publicKeyPath: "~/.sanna/keys/<key-id>.pub",
+  publicKeyPath: "issuer.pub",
   outputPath: "evidence.zip",
 });
 
-// Verify bundle (7-step verification)
+// Verify bundle integrity
 const result = verifyBundle("evidence.zip");
-console.log(result.passed);  // true if all 7 checks pass
+console.log(result.valid);
 ```
-
-No network. No API keys. No vendor dependency.
 
 ## Enterprise Features
 
@@ -646,10 +703,10 @@ No network. No API keys. No vendor dependency.
 
 ## Cryptographic Design
 
-- **Signing**: Ed25519 over canonical JSON (RFC 8785-style deterministic serialization)
-- **Hashing**: SHA-256 for all content hashes, fingerprints, and key IDs
-- **Canonicalization**: Sorted keys, NFC Unicode normalization, integer-only numerics (no floats in signed content)
-- **Fingerprinting**: 14 pipe-delimited fields hashed with SHA-256; 16-hex truncation for display, 64-hex for full fingerprint
+- **Signing** uses Ed25519 over the canonical receipt JSON.
+- **Hashing** uses SHA-256 for content hashes, fingerprints, and key IDs.
+- **Receipt canonicalization** orders object keys by their UTF-8 bytes in 1.6.0 and uses NFC Unicode normalization and integer-only numbers.
+- **Fingerprinting** uses the fields for the receipt's `checks_version`. The full fingerprint contains 64 hexadecimal characters. The short fingerprint uses its first 16 characters.
 
 See the [Sanna Protocol specification](https://github.com/sanna-ai/sanna-protocol) for full cryptographic construction details.
 
@@ -679,21 +736,18 @@ Receipts are attestations of process, not guarantees of outcome.
 
 ## Cross-Language Compatibility
 
-Receipts generated by the TypeScript SDK verify in the [Python SDK](https://github.com/sanna-ai/sanna), and vice versa. Key pairs are interchangeable — both SDKs use PKCS#8 (private) and SPKI (public) PEM encoding for Ed25519 keys.
+The 1.6.0 [Python SDK](https://github.com/sanna-ai/sanna) and TypeScript SDK
+can verify each other's supported receipt formats. Both SDKs use PKCS#8
+for private keys and SPKI for public keys. Both key types use PEM encoding.
 
 Cross-language parity is verified against golden fixtures in the [sanna-protocol](https://github.com/sanna-ai/sanna-protocol) repository. The test suite includes cross-language verification tests covering receipt fingerprinting, content hashing, canonicalization, and signature verification. v1.5 Python fixtures (21-field fingerprint, checks_version "10") are verified end-to-end including tool_name, agent_model, enforcement_surface, invariants_scope, and agent_identity; v1.5 TypeScript receipts use the same 21-field fingerprint formula.
 
-```typescript
-// Keys generated by the Python SDK work in TypeScript
-import { loadPublicKey, verifyReceipt } from "@sanna-ai/core";
+<a name="install"></a>
 
-const pythonKey = loadPublicKey("python-generated-key.pub");
-const pythonReceipt = JSON.parse(readFileSync("python-receipt.json", "utf-8"));
-const result = verifyReceipt(pythonReceipt, pythonKey);
-// result.valid === true
-```
+## Install published SDK packages
 
-## Install
+These commands install the versions tagged `latest` on npm. For the 1.6.0
+reader, use the [locked GitHub release archive](#install-and-test-the-160-receipt-reader).
 
 ```bash
 npm install @sanna-ai/core           # Core library
