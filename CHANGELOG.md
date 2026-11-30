@@ -13,6 +13,7 @@ The 1.6.0 rollout covers the isolated, strict single-receipt verifier. Its CLI r
 - Enforced gateway startup requires a trusted author key and v2 policy signature. Call receipts identify which checks ran and the coverage of declared invariants.
 - CLI subprocess and HTTP interceptors sign ordinary receipts when configured. Hashes-only storage retains original digests and omits raw inputs and outputs. Enforced startup waits for the sink to acknowledge the manifest.
 - New receipt writers and signers reject integers outside ±(2^53 − 1). Gateway input and action digests follow §7.2. The reasoning digest hashes the raw UTF-8 justification, or empty bytes when absent. Readers recognize historical TypeScript input commitments and identify omitted content.
+- The canonical receipt schema (protocol §2.1) admits this SDK's 1.0.0 default `tool_version: "sanna-ts/1.0.0"` only with `spec_version` `"1.1"` and `checks_version` `"6"`. The rule is outside `allOf`, so core's current verifier behavior is unchanged. A saved receipt from the published 1.0.0 package remains a positive regression case for the verifier and the complete schema.
 
 ### Changed
 - All four packages 1.5.2 -> 1.6.0; internal `@sanna-ai/*` dependency floors -> `^1.6.0`; core `TOOL_VERSION` -> `1.6.0`.
