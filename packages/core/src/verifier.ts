@@ -20,7 +20,13 @@ import {
   receiptKeyOrderDiverges,
 } from "./hashing.js";
 import type { ReceiptCanonicalProfile } from "./hashing.js";
-import { verify, getKeyId, sanitizeForSigning, describeEd25519KeyProblem } from "./crypto.js";
+import {
+  verify,
+  getKeyId,
+  sanitizeForSigning,
+  describeEd25519KeyProblem,
+  isStandardPaddedBase64,
+} from "./crypto.js";
 import {
   checksTriggerSelectionAmbiguous,
   computeContentHashes,
@@ -270,6 +276,11 @@ function checkSignature(
   const signatureB64 = String(sigBlock.signature ?? "");
   if (!signatureB64) {
     errors.push("Receipt signature value is empty");
+    return errors;
+  }
+  // Receipt intake: spec §5.1 standard padded Base64, ASCII whitespace only.
+  if (!isStandardPaddedBase64(signatureB64)) {
+    errors.push("Receipt signature is not standard padded Base64 (spec §5.1)");
     return errors;
   }
 

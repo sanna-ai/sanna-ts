@@ -136,6 +136,22 @@ export function sign(data: Buffer, privateKey: KeyObject): string {
   return sig.toString("base64");
 }
 
+// RFC 4648 §4 standard alphabet in complete 4-character groups, with the
+// required "=" padding and only at the end.
+const STANDARD_PADDED_BASE64_RE =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * True iff `value` is spec §5.1 Base64 text: after removing only TAB, LF, CR
+ * and SPACE it is non-empty standard-alphabet Base64 with correct padding.
+ * Node's Base64 decoder is permissive (Base64url, missing padding, skipped
+ * characters), so receipt intake checks this before decoding.
+ */
+export function isStandardPaddedBase64(value: string): boolean {
+  const cleaned = value.replace(/[\t\n\r ]/g, "");
+  return cleaned.length > 0 && STANDARD_PADDED_BASE64_RE.test(cleaned);
+}
+
 /**
  * Verify an Ed25519 signature.
  * `signature` is standard Base64 (RFC 4648).

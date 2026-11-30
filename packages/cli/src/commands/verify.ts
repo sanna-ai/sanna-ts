@@ -18,7 +18,7 @@ import type {
   ReceiptRevisionLinkage,
 } from "@sanna-ai/core";
 import type { KeyObject } from "node:crypto";
-import { parseReceiptJson } from "../receipt-json.js";
+import { decodeReceiptUtf8, parseReceiptJson, ReceiptNumberError } from "../receipt-json.js";
 
 function toList(v: string | string[] | undefined): string[] {
   if (v === undefined) return [];
@@ -75,10 +75,16 @@ export async function runVerify(
 ): Promise<void> {
   let receipt: Record<string, unknown>;
   try {
-    // Rejects duplicate object member names (any depth) before verification.
-    receipt = parseReceiptJson(readFileSync(file, "utf-8")) as Record<string, unknown>;
+    // Strict UTF-8; rejects duplicate object member names (any depth),
+    // non-integers and integers this reader cannot hold and serialize
+    // exactly (spec §3.2) before verification.
+    receipt = parseReceiptJson(decodeReceiptUtf8(readFileSync(file))) as Record<string, unknown>;
   } catch (e) {
-    console.error(`Error: Invalid JSON in receipt: ${e}`);
+    if (e instanceof ReceiptNumberError) {
+      console.error(`Error: Unsupported number in receipt: ${e.message}`);
+    } else {
+      console.error(`Error: Invalid JSON in receipt: ${e}`);
+    }
     process.exitCode = 1;
     return;
   }
