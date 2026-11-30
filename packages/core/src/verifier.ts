@@ -1069,6 +1069,69 @@ export function checkGatewayTriad(
   return out;
 }
 
+/**
+ * CFC-C (spec §2.23.4, §4.6): halt evidence must name the policy the receipt
+ * cites. When `enforcement.constitution_status_evidence` is present (a
+ * non-null value), its `constitution_policy_hash` must be a 64-char lowercase
+ * SHA-256 hex string exactly equal to `constitution_ref.policy_hash`. A
+ * malformed evidence object or a missing, malformed or different reference is
+ * an error. Absent or null evidence is out of scope (present=false), matching
+ * the schema's CFC-B/CFC-D treatment of null evidence. Purely local: no policy
+ * or network lookup.
+ */
+export function checkConstitutionStatusBinding(
+  receipt: Record<string, unknown>,
+): { present: boolean; errors: string[] } {
+  const enforcement = receipt.enforcement;
+  if (!isPlainObject(enforcement)) return { present: false, errors: [] };
+  if (!Object.prototype.hasOwnProperty.call(enforcement, "constitution_status_evidence")) {
+    return { present: false, errors: [] };
+  }
+  const evidence = enforcement.constitution_status_evidence;
+  if (evidence === null || evidence === undefined) return { present: false, errors: [] };
+
+  const prefix = "CFC-C (spec Section 2.23.4): ";
+  if (!isPlainObject(evidence)) {
+    return { present: true, errors: [`${prefix}enforcement.constitution_status_evidence must be an object`] };
+  }
+  const evidenceHash = Object.prototype.hasOwnProperty.call(evidence, "constitution_policy_hash")
+    ? evidence.constitution_policy_hash
+    : undefined;
+  if (typeof evidenceHash !== "string" || !HEX64_RE.test(evidenceHash)) {
+    return {
+      present: true,
+      errors: [
+        `${prefix}enforcement.constitution_status_evidence.constitution_policy_hash is ` +
+          `missing or malformed (expected 64 lowercase hex chars)`,
+      ],
+    };
+  }
+  const ref = receipt.constitution_ref;
+  const refHash =
+    isPlainObject(ref) && Object.prototype.hasOwnProperty.call(ref, "policy_hash")
+      ? ref.policy_hash
+      : undefined;
+  if (typeof refHash !== "string" || refHash.length === 0) {
+    return {
+      present: true,
+      errors: [
+        `${prefix}constitution status evidence is present but the receipt has no ` +
+          `constitution_ref.policy_hash to bind it to`,
+      ],
+    };
+  }
+  if (refHash !== evidenceHash) {
+    return {
+      present: true,
+      errors: [
+        `${prefix}enforcement.constitution_status_evidence.constitution_policy_hash ` +
+          `'${evidenceHash}' does not equal constitution_ref.policy_hash '${refHash}'`,
+      ],
+    };
+  }
+  return { present: true, errors: [] };
+}
+
 // ── Public API ───────────────────────────────────────────────────────
 
 /**
@@ -1079,7 +1142,8 @@ export function checkGatewayTriad(
  * 2. Signature verification (Ed25519)
  * 3. Fingerprint recalculation
  * 4. Content hash verification
- * 5. Status/count consistency
+ * 5. Status/count consistency, plus CFC-C halt-evidence binding when
+ *    constitution status evidence is present (checkConstitutionStatusBinding)
  * 6. Timestamp sanity
  * 7. Gateway Receipt Triad input/action commitment (checkGatewayTriad)
  */
@@ -1207,6 +1271,14 @@ export function verifyReceipt(
   checksPerformed.push("status_consistency");
   const statusErrors = checkStatusConsistency(receipt);
   record("status_consistency", statusErrors);
+
+  // 5b. CFC-C halt-evidence binding (spec §2.23.4, §4.6). Runs only when
+  // status evidence is present, so other receipts' results are unchanged.
+  const statusBinding = checkConstitutionStatusBinding(receipt);
+  if (statusBinding.present) {
+    checksPerformed.push("constitution_status_binding");
+    record("constitution_status_binding", statusBinding.errors);
+  }
 
   // 6. Timestamp sanity
   checksPerformed.push("timestamp");

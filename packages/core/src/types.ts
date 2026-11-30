@@ -435,7 +435,8 @@ export interface VerificationResult {
   /**
    * The same errors as `errors`, grouped by the checks_performed entry that
    * produced them ("schema", "signature", "fingerprint", "content_hashes",
-   * "status_consistency", "timestamp", "manifest_checks"). Every entry of
+   * "status_consistency", "constitution_status_binding", "timestamp",
+   * "manifest_checks"). Every entry of
    * `errors` appears in exactly one group; a performed check with no errors
    * has an empty list. Set by verifyReceipt.
    */
