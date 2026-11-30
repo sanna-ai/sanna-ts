@@ -69,11 +69,26 @@ export interface Manifest {
   surfaces: Surfaces;
 }
 
+export interface GenerateManifestOptions {
+  /**
+   * Set only by an activated CLI interceptor (enforcement_surface
+   * `cli_interceptor`). When the constitution declares no `cli_permissions`
+   * block, the evaluator allows every invocation, so the cli surface then
+   * describes that effective default: empty lists, no reasons,
+   * `mode: "permissive"` -- the same bytes (and content-mode treatment) as a
+   * declared empty permissive block. Default false: generic callers keep
+   * omitting an undeclared cli surface. No effect when the block is declared.
+   * Mirrors `cli_interceptor_active` in sanna.manifest.generate_manifest.
+   */
+  cliInterceptorActive?: boolean;
+}
+
 export function generateManifest(
   constitution: Constitution | null,
   mcpTools?: string[],
   surfaces?: Array<"mcp" | "cli" | "http">,
   contentMode?: "full" | "redacted" | "hashes_only",
+  options: GenerateManifestOptions = {},
 ): Manifest {
   const surfacesDict: Partial<Record<"mcp" | "cli" | "http", Record<string, unknown>>> = {};
 
@@ -81,7 +96,7 @@ export function generateManifest(
     surfacesDict.mcp = _generateMcpSurface(constitution, mcpTools) as unknown as Record<string, unknown>;
   }
 
-  if (constitution !== null && constitution.cli_permissions !== null) {
+  if (constitution !== null && (constitution.cli_permissions !== null || options.cliInterceptorActive === true)) {
     surfacesDict.cli = _generateCliSurface(constitution) as unknown as Record<string, unknown>;
   }
 
@@ -203,41 +218,142 @@ function _generateMcpSurface(
   };
 }
 
-function _generateCliSurface(constitution: Constitution): CliSurface {
-  const cp = constitution.cli_permissions;
-  if (cp === null) {
-    return { patterns_delivered: [], patterns_suppressed: [], suppression_reasons: {}, mode: "strict" };
+/**
+ * Separator between an executable name and a rule position in a qualified
+ * CLI selector (spec Section 2.20.4). Constitution validation rejects path
+ * separators in cli_permissions binaries, so a bare executable token never
+ * contains it and a qualified selector always does.
+ */
+export const CLI_SELECTOR_SEPARATOR = "/";
+
+/**
+ * Executable names spelled out in a bare or qualified selector: the RFC 3986
+ * unreserved ASCII set. Every selector is therefore ASCII and
+ * unchanged by hashContent canonicalization (NFC, line endings, whitespace
+ * strip), so UTF-16 (JavaScript) and code point (Python) sorts agree and
+ * hashes_only entries stay distinct. Any other name, including every
+ * non-ASCII name, is qualified index-only as `/<index>`.
+ */
+const CLI_SELECTOR_SPELLED_BINARY = /^[A-Za-z0-9._~-]+$/;
+
+function _qualifiedCliSelector(binary: unknown, index: number): string {
+  if (typeof binary === "string" && CLI_SELECTOR_SPELLED_BINARY.test(binary)) {
+    return `${binary}${CLI_SELECTOR_SEPARATOR}${index}`;
   }
+  return `${CLI_SELECTOR_SEPARATOR}${index}`;
+}
+
+export interface CliRuleSelector {
+  selector: string;
+  /** Suppression reason, or null when the rule is delivered. */
+  suppressionReason: string | null;
+}
+
+function _cliRuleSuppressionReason(authority: string, escalationVisibility: string): string | null {
+  if (authority === "cannot_execute") return SUPPRESSION_REASON_CANNOT_EXECUTE;
+  if (authority === "must_escalate" && escalationVisibility === "suppressed") {
+    return SUPPRESSION_REASON_ESCALATION_SUPPRESSED;
+  }
+  return null;
+}
+
+/**
+ * Session manifest selector and suppression reason for each CLI rule
+ * (spec Section 2.20.4), aligned by position with cli_permissions.commands.
+ *
+ * An executable with an unreserved ASCII name (`[A-Za-z0-9._~-]+`) whose
+ * rules all share one listing (delivered, or suppressed for the same reason)
+ * keeps its bare name as the selector for each of them, which is the
+ * historical token; those rules deliberately share it. Bare selectors are
+ * therefore portable too: canonicalization-invariant and identically sorted
+ * by code point and UTF-16. Otherwise each rule is qualified by its 0-based
+ * position in cli_permissions.commands: `<binary>/<index>` when the name is
+ * unreserved ASCII (e.g. `echo/2`), else index-only `/<index>`, even when
+ * all of its rules share one listing.
+ * Rule ids and argv patterns are not part of a selector. A selector names
+ * declared rules; it does not by itself grant or deny every argument list
+ * for the executable. Mirrors sanna.manifest.cli_rule_selectors.
+ */
+export function cliRuleSelectors(constitution: Constitution): CliRuleSelector[] {
+  const cp = constitution.cli_permissions;
+  if (!cp) return [];
 
   const escalationVisibility =
     constitution.authority_boundaries?.escalation_visibility ?? "visible";
 
-  const delivered: string[] = [];
-  const suppressed: string[] = [];
-  const suppressionReasons: Record<string, string> = {};
+  const reasons = cp.commands.map((cmd) =>
+    _cliRuleSuppressionReason(cmd.authority, escalationVisibility),
+  );
+  const listings = new Map<unknown, Set<string | null>>();
+  cp.commands.forEach((cmd, index) => {
+    let seen = listings.get(cmd.binary);
+    if (seen === undefined) {
+      seen = new Set();
+      listings.set(cmd.binary, seen);
+    }
+    seen.add(reasons[index]);
+  });
 
-  for (const cmd of cp.commands) {
-    const pattern = cmd.binary;
-    if (cmd.authority === "cannot_execute") {
-      suppressed.push(pattern);
-      suppressionReasons[pattern] = SUPPRESSION_REASON_CANNOT_EXECUTE;
-    } else if (cmd.authority === "must_escalate") {
-      if (escalationVisibility === "suppressed") {
-        suppressed.push(pattern);
-        suppressionReasons[pattern] = SUPPRESSION_REASON_ESCALATION_SUPPRESSED;
-      } else {
-        delivered.push(pattern);
-      }
+  return cp.commands.map((cmd, index) => {
+    const binary: unknown = cmd.binary;
+    // Bare only for portable names (the same predicate as spelled-out
+    // qualified selectors, which also excludes the separator); any other
+    // name uses the existing index-only spelling even when all its rules
+    // share one listing.
+    const bare =
+      typeof binary === "string" &&
+      CLI_SELECTOR_SPELLED_BINARY.test(binary) &&
+      listings.get(binary)!.size === 1;
+    return {
+      selector: bare ? (binary as string) : _qualifiedCliSelector(binary, index),
+      suppressionReason: reasons[index],
+    };
+  });
+}
+
+/**
+ * Raw (untreated) selectors of suppressed CLI rules, keyed by position.
+ * CLI interceptor anomaly state: an invocation is an anomaly candidate only
+ * when the evaluator's first-matching rule (`command_index`) is a key here.
+ * Sourced from the constitution, never from the content-mode-treated
+ * manifest extension (same rationale as getSuppressedPatterns).
+ */
+export function suppressedCliRuleSelectors(constitution: Constitution): Map<number, string> {
+  const out = new Map<number, string>();
+  cliRuleSelectors(constitution).forEach(({ selector, suppressionReason }, index) => {
+    if (suppressionReason !== null) out.set(index, selector);
+  });
+  return out;
+}
+
+function _generateCliSurface(constitution: Constitution): CliSurface {
+  const cp = constitution.cli_permissions;
+  // List entries are rule selectors (spec Section 2.20.4); each is listed once.
+  const delivered = new Set<string>();
+  const suppressed = new Set<string>();
+  // A Map, not a plain object: selectors are policy-supplied strings, and
+  // dynamic assignment of a key such as `__proto__` would set the prototype
+  // (dropping the entry) instead of recording the reason.
+  const suppressionReasons = new Map<string, string>();
+
+  for (const { selector, suppressionReason } of cliRuleSelectors(constitution)) {
+    if (suppressionReason === null) {
+      delivered.add(selector);
     } else {
-      delivered.push(pattern);
+      suppressed.add(selector);
+      suppressionReasons.set(selector, suppressionReason);
     }
   }
 
   return {
     patterns_delivered: [...delivered].sort(),
     patterns_suppressed: [...suppressed].sort(),
-    suppression_reasons: suppressionReasons,
-    mode: cp.mode,
+    // Object.fromEntries defines own data properties, so every key
+    // (including `__proto__`) is an own enumerable entry for JSON and the
+    // redacted / hashes_only treatments.
+    suppression_reasons: Object.fromEntries(suppressionReasons),
+    // An active interceptor without CLI declarations allows calls by default.
+    mode: cp?.mode ?? "permissive",
   };
 }
 
@@ -296,6 +412,16 @@ function _generateHttpSurface(constitution: Constitution): HttpSurface {
  * - `cannot_execute` authority -> suppressed
  * - `must_escalate` authority + `escalation_visibility === "suppressed"` -> suppressed
  * - any other case -> NOT suppressed
+ *
+ * For "cli" this returns the raw `binary` of every suppressed rule, a coarser
+ * view than the manifest's per-rule selectors (protocol §2.20.4): an
+ * executable with both allowed and suppressed argv rules is returned here
+ * even though some of its invocations are allowed, and its names are not
+ * manifest list entries (the manifest may spell them `echo/1` or index-only
+ * `/1`). Do not match these against manifest lists or treat membership as
+ * "every invocation is denied". The CLI interceptor keys anomaly decisions on
+ * the evaluator's matched rule via `suppressedCliRuleSelectors`; this helper
+ * is unchanged for existing callers.
  *
  * @param constitution The constitution with cli_permissions / api_permissions /
  *   authority_boundaries.

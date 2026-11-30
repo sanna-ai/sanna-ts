@@ -28,7 +28,13 @@ export {
   hashBytes,
   hashContent,
   hashObj,
+  canonicalizeReceipt,
+  hashReceiptObj,
+  RECEIPT_CANONICAL_PROFILE,
+  LEGACY_RECEIPT_CANONICAL_PROFILE,
 } from "./hashing.js";
+
+export type { ReceiptCanonicalProfile } from "./hashing.js";
 
 export {
   generateKeypair,
@@ -48,9 +54,18 @@ export {
   parseConstitution,
   validateConstitutionData,
   verifyConstitutionSignature,
+  listV1UnboundControls,
   computeFileContentHash,
   signConstitution,
   saveConstitution,
+  computeConstitutionHash,
+  inspectConstitutionPolicyHash,
+} from "./constitution.js";
+
+export type {
+  ConstitutionPolicyHashStatus,
+  ConstitutionPolicyHashInspection,
+  LegacyPolicyHashScope,
 } from "./constitution.js";
 
 export {
@@ -155,9 +170,40 @@ export {
   verifyApproval,
   isApprovalExpired,
   ApprovalStore,
+  APPROVAL_ENVELOPE_FORMAT,
+  APPROVAL_ENVELOPE_VERSION,
+  ConstitutionApprovalError,
+  computeConstitutionRevision,
+  createConstitutionApproval,
+  addConstitutionApproval,
+  verifyConstitutionApproval,
+  isConstitutionApprovalEnvelope,
+  inspectApprovalSidecar,
+  buildReceiptConstitutionRef,
+  verifyReceiptRevisionLinkage,
+  approvalChainVerdict,
+  classifyEmbeddedApprovalClaim,
 } from "./approval.js";
 
-export type { CreateApprovalOptions, ApprovalStoreFilters } from "./approval.js";
+export type {
+  CreateApprovalOptions,
+  ApprovalStoreFilters,
+  ConstitutionRevision,
+  ConstitutionApprovalTerms,
+  ConstitutionApprovalEntry,
+  ConstitutionApprovalState,
+  ConstitutionApprovalErrorCode,
+  ConstitutionApprovalEnvelope,
+  ConstitutionApprovalDetail,
+  ConstitutionApprovalVerification,
+  CreateConstitutionApprovalOptions,
+  ConstitutionApprovalTimeOptions,
+  ApprovalSidecarDiagnostics,
+  ReceiptRevisionLinkage,
+  ReceiptRevisionLinkageVerdict,
+  ReceiptConstitutionReference,
+  ApprovalChainVerdict,
+} from "./approval.js";
 
 export {
   createIdentityClaim,
@@ -195,7 +241,7 @@ export type { CloudHTTPSinkOptions } from "./sinks/index.js";
 
 export { redactAttemptedField } from "./anomaly.js";
 
-export { applyRedaction, makeRedactionMarker } from "./redaction.js";
+export { applyRedaction, makeRedactionMarker, stringifyPythonEquivalent } from "./redaction.js";
 export type { RedactionConfig, RedactionMarker } from "./redaction.js";
 
 export { patchChildProcess, unpatchChildProcess } from "./interceptors/index.js";
@@ -228,6 +274,7 @@ export type {
   Enforcement,
   ConstitutionRef,
   VerificationResult,
+  VerifyReceiptOptions,
   Check,
   ReceiptQueryFilters,
   DriftStatus,
@@ -236,6 +283,13 @@ export type {
   DriftReport,
   BundleCheck,
   BundleVerificationResult,
+  BundleProvenanceLinkage,
+  BundleRuntimeSignatureVerification,
+  BundleRevisionLinkage,
+  BundleApprovalScope,
+  BundleApproverAuthentication,
+  BundleSharedKeyRole,
+  BundleApprovalEvidence,
   CreateBundleOptions,
   EnforcementMode,
   SannaObserveOptions,

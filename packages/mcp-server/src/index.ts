@@ -28,11 +28,11 @@ async function loadConfigFile(): Promise<Partial<SannaMCPConfig>> {
     }
   }
 
-  // Try YAML config (only if js-yaml available through @sanna-ai/core's dep)
+  // YAML config. js-yaml is a direct runtime dependency of this package.
   const yamlPath = resolve("sanna-mcp.yaml");
   if (existsSync(yamlPath)) {
     try {
-      // Dynamic import to avoid hard dependency
+      // Loaded lazily, only when a YAML config file is present.
       const yaml = await import("js-yaml");
       const raw = readFileSync(yamlPath, "utf-8");
       const data = yaml.load(raw) as Record<string, unknown>;
@@ -89,8 +89,10 @@ Usage: sanna-mcp-server [options]
 Options:
   --constitution-path <path>   Default constitution YAML path
   --db-path <path>             SQLite receipts database path
-  --signing-key-path <path>    Ed25519 private key for signing
-  --public-key-path <path>     Ed25519 public key for verification
+  --signing-key-path <path>    Operator Ed25519 private key for receipt signing
+                               (requires --public-key-path and --constitution-path;
+                               the pinned constitution must verify before signing)
+  --public-key-path <path>     Trusted constitution author Ed25519 public key
   -h, --help                   Show this help
 
 Environment variables:

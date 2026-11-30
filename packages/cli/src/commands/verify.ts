@@ -5,20 +5,59 @@ import {
   loadPublicKey,
   loadConstitution,
   verifyConstitutionSignature,
-  verifyApproval,
-  getKeyId,
+  verifyConstitutionApproval,
+  isConstitutionApprovalEnvelope,
+  inspectApprovalSidecar,
+  verifyReceiptRevisionLinkage,
+  approvalChainVerdict,
+  classifyEmbeddedApprovalClaim,
 } from "@sanna-ai/core";
-import type { ApprovalRequest } from "@sanna-ai/core";
+import type {
+  Constitution,
+  ApprovalChainVerdict,
+  ReceiptRevisionLinkage,
+} from "@sanna-ai/core";
 import type { KeyObject } from "node:crypto";
+import { decodeReceiptUtf8, parseReceiptJson, ReceiptNumberError } from "../receipt-json.js";
+
+function toList(v: string | string[] | undefined): string[] {
+  if (v === undefined) return [];
+  return (Array.isArray(v) ? v : [v]).filter((p) => p !== "");
+}
+
+interface ApprovalChainResult {
+  /** verified_chain is the only verdict that exits 0. */
+  verdict: ApprovalChainVerdict;
+  /** State of the approval sidecar itself (standalone authentication). */
+  approval_state: string | null;
+  /** Receipt → current author-signed revision linkage, when evaluated. */
+  linkage: ReceiptRevisionLinkage | null;
+}
 
 interface VerifyResult {
+  /** Overall verdict for everything requested; drives the exit status. */
   valid: boolean;
+  /** Receipt-only integrity verdict (schema, signature, fingerprint, ...). */
+  receipt_valid: boolean;
   errors: string[];
   warnings: string[];
   checks_performed: string[];
   constitution_valid: boolean | null;
+  /** Standalone approval authentication against the current revision. */
   approval_valid: boolean | null;
+  approval_chain: ApprovalChainResult | null;
 }
+
+const CHAIN_FAILURE_TEXT: Partial<Record<ApprovalChainVerdict, string>> = {
+  missing_linkage:
+    "the receipt does not reference an exact author-signed revision (it records only " +
+    "document_id/policy_hash, e.g. a historical receipt), so it cannot be linked to the approval",
+  unauthenticated_linkage:
+    "the receipt's constitution reference is not authenticated by the trusted receipt key " +
+    "(--public-key), so exact revision linkage cannot be claimed",
+  mismatched_linkage:
+    "the receipt is bound to a different constitution revision than the approved current revision",
+};
 
 export async function runVerify(
   file: string,
@@ -26,36 +65,70 @@ export async function runVerify(
     publicKey?: string;
     constitution?: string;
     constitutionPublicKey?: string;
-    approverPublicKey?: string;
+    /** Trusted, eligible approver public keys (repeatable). */
+    approverPublicKey?: string | string[];
+    /** Revision-bound approval sidecar to verify against --constitution. */
+    approvalFile?: string;
     strict?: boolean;
     format?: string;
   },
 ): Promise<void> {
   let receipt: Record<string, unknown>;
   try {
-    receipt = JSON.parse(readFileSync(file, "utf-8")) as Record<string, unknown>;
+    // Strict UTF-8; rejects duplicate object member names (any depth),
+    // non-integers and integers this reader cannot hold and serialize
+    // exactly (spec §3.2) before verification.
+    receipt = parseReceiptJson(decodeReceiptUtf8(readFileSync(file))) as Record<string, unknown>;
   } catch (e) {
-    console.error(`Error: Invalid JSON in receipt: ${e}`);
+    if (e instanceof ReceiptNumberError) {
+      console.error(`Error: Unsupported number in receipt: ${e.message}`);
+    } else {
+      console.error(`Error: Invalid JSON in receipt: ${e}`);
+    }
     process.exitCode = 1;
     return;
   }
 
   const result: VerifyResult = {
     valid: true,
+    receipt_valid: true,
     errors: [],
     warnings: [],
     checks_performed: [],
     constitution_valid: null,
     approval_valid: null,
+    approval_chain: null,
   };
 
   // ── Stage 1: Receipt verification ──────────────────────────────────
-  const publicKey = options.publicKey ? loadPublicKey(options.publicKey) : undefined;
-  const receiptResult = verifyReceipt(receipt, publicKey);
+  // A --public-key that cannot be used (e.g. a legitimate Ed448/RSA/ECDSA
+  // key) fails the signature check but does not abort: the remaining
+  // integrity, constitution and approval stages still run and the normal
+  // verification document (JSON or summary) is emitted with a nonzero exit.
+  let publicKey;
+  let publicKeyError: string | null = null;
+  try {
+    publicKey = options.publicKey ? loadPublicKey(options.publicKey) : undefined;
+  } catch (e) {
+    publicKeyError = `Failed to load --public-key: ${(e as Error).message}`;
+    console.error(`Error: ${publicKeyError}`);
+    result.checks_performed.push("signature");
+    result.errors.push(publicKeyError);
+    result.valid = false;
+  }
+  // --strict reaches core: full pinned schema, exact fingerprint/content-hash
+  // comparisons and all three nested gateway triad digest formats.
+  const receiptResult = verifyReceipt(receipt, publicKey, { strict: options.strict === true });
 
   result.checks_performed.push(...receiptResult.checks_performed);
   result.errors.push(...receiptResult.errors);
-  result.warnings.push(...receiptResult.warnings);
+  result.warnings.push(
+    ...receiptResult.warnings.filter(
+      // A key was supplied but refused; "no public key provided" would mislead.
+      (w) => !(publicKeyError && w.startsWith("Signature present but no public key provided")),
+    ),
+  );
+  result.receipt_valid = !publicKeyError && receiptResult.valid;
   if (!receiptResult.valid) result.valid = false;
 
   // ── Stage 2: Strict mode enforcement ───────────────────────────────
@@ -71,11 +144,13 @@ export async function runVerify(
   }
 
   // ── Stage 3: Constitution chain verification ───────────────────────
+  let loadedConstitution: Constitution | null = null;
   if (options.constitution) {
     result.checks_performed.push("constitution_chain");
 
     try {
       const constitution = loadConstitution(options.constitution);
+      loadedConstitution = constitution;
 
       // Verify constitution signature if key provided
       if (options.constitutionPublicKey) {
@@ -114,36 +189,10 @@ export async function runVerify(
   }
 
   // ── Stage 4: Approval chain verification ───────────────────────────
-  if (options.approverPublicKey) {
+  const approverKeyPaths = toList(options.approverPublicKey);
+  if (options.approvalFile || approverKeyPaths.length > 0) {
     result.checks_performed.push("approval_chain");
-
-    const constRef = receipt.constitution_ref as Record<string, unknown> | undefined;
-    const approvalBlock = constRef?.constitution_approval as Record<string, unknown> | undefined;
-
-    if (approvalBlock && approvalBlock.approvals) {
-      try {
-        const approverPubKey = loadPublicKey(options.approverPublicKey);
-        const approverKeyId = getKeyId(approverPubKey);
-        const keyMap = new Map<string, KeyObject>();
-        keyMap.set(approverKeyId, approverPubKey);
-
-        const approvalResult = verifyApproval(approvalBlock as ApprovalRequest, keyMap);
-        if (approvalResult.valid) {
-          result.approval_valid = true;
-        } else {
-          result.errors.push("Approval signature verification failed");
-          result.approval_valid = false;
-          result.valid = false;
-        }
-      } catch (e) {
-        result.errors.push(`Approval verification error: ${(e as Error).message}`);
-        result.approval_valid = false;
-        result.valid = false;
-      }
-    } else {
-      result.warnings.push("Receipt has no constitution_approval block to verify");
-      result.approval_valid = null;
-    }
+    verifyApprovalChain(receipt, options, approverKeyPaths, loadedConstitution, publicKey, result);
   }
 
   // ── Output ─────────────────────────────────────────────────────────
@@ -155,6 +204,147 @@ export async function runVerify(
 
   if (!result.valid) {
     process.exitCode = 1;
+  }
+}
+
+/**
+ * Authoritative approval chain verification. Acceptance is only reported
+ * for a revision-bound v2 sidecar verified against the current
+ * constitution, a trusted author key and trusted approver keys. Legacy
+ * records are diagnostics only and never accepted.
+ *
+ * The chain (receipt → exact author-signed revision → approval) is only
+ * reported as verified when the receipt also verifies under the trusted
+ * receipt key and its authenticated constitution_ref names exactly the
+ * approved revision. Anything less exits non-zero with a specific verdict.
+ */
+function verifyApprovalChain(
+  receipt: Record<string, unknown>,
+  options: { approvalFile?: string; constitution?: string; constitutionPublicKey?: string },
+  approverKeyPaths: string[],
+  constitution: Constitution | null,
+  receiptKey: KeyObject | undefined,
+  result: VerifyResult,
+): void {
+  const chain: ApprovalChainResult = {
+    verdict: "approval_not_accepted",
+    approval_state: null,
+    linkage: null,
+  };
+  result.approval_chain = chain;
+  const refuse = (msg: string) => {
+    result.errors.push(msg);
+    result.approval_valid = false;
+    result.valid = false;
+  };
+
+  const embedded = classifyEmbeddedApprovalClaim(receipt);
+  let source: unknown;
+  if (options.approvalFile) {
+    try {
+      source = JSON.parse(readFileSync(options.approvalFile, "utf-8"));
+    } catch (e) {
+      refuse(`Failed to read approval file: ${(e as Error).message}`);
+      return;
+    }
+    if (embedded === "envelope") {
+      result.warnings.push(
+        "Ignoring approval envelope embedded in receipt constitution_ref.constitution_approval: " +
+          "unsupported by the pinned receipt schema; only --approval-file is evaluated",
+      );
+    }
+  } else {
+    const constRef = receipt.constitution_ref as Record<string, unknown> | undefined;
+    source = constRef?.constitution_approval;
+    if (source == null) {
+      result.warnings.push("Receipt has no constitution_approval block to verify");
+      result.approval_valid = null;
+      result.approval_chain = null;
+      return;
+    }
+    if (embedded === "envelope") {
+      // The pinned schema admits only {status: unapproved} or a fixed
+      // approved record here, and the field is excluded from the receipt
+      // fingerprint, so an embedded sidecar is never approval evidence.
+      chain.verdict = "unsupported_approval_claim";
+      refuse(
+        "Receipt embeds a revision-bound approval envelope in constitution_ref.constitution_approval. " +
+          "That form is not supported by the pinned receipt schema and the field is excluded from the " +
+          "receipt fingerprint, so it cannot establish acceptance. Verify the approval sidecar with --approval-file.",
+      );
+      return;
+    }
+  }
+
+  if (!isConstitutionApprovalEnvelope(source)) {
+    const diag = inspectApprovalSidecar(source);
+    if (diag.format === "legacy") {
+      chain.approval_state = "legacy";
+      refuse(
+        "Legacy approval record is diagnostic only: it is not bound to an author-signed " +
+          "constitution revision and cannot establish acceptance",
+      );
+    } else if (options.approvalFile) {
+      chain.approval_state = "invalid";
+      refuse("Approval file is not a revision-bound approval envelope");
+    } else {
+      result.warnings.push(
+        "Receipt constitution_approval block is not a revision-bound approval envelope; " +
+          "it cannot establish acceptance",
+      );
+      result.approval_valid = null;
+      result.approval_chain = null;
+    }
+    return;
+  }
+
+  if (!options.constitution) {
+    refuse("Approval verification requires --constitution (the current author-signed document)");
+    return;
+  }
+  if (!options.constitutionPublicKey) {
+    refuse("Approval verification requires --constitution-public-key (the trusted author key)");
+    return;
+  }
+  if (approverKeyPaths.length === 0) {
+    refuse("Approval verification requires at least one trusted --approver-public-key");
+    return;
+  }
+  if (!constitution) {
+    refuse("Approval verification failed: constitution could not be loaded");
+    return;
+  }
+
+  try {
+    const authorKey = loadPublicKey(options.constitutionPublicKey);
+    const approverKeys = approverKeyPaths.map((p) => loadPublicKey(p));
+    const v = verifyConstitutionApproval(source, constitution, authorKey, approverKeys);
+    chain.approval_state = v.state;
+    result.warnings.push(...v.warnings);
+    if (v.accepted) {
+      result.approval_valid = true;
+    } else {
+      refuse(`Approval not accepted (${v.state}): ${v.errors.join("; ")}`);
+    }
+
+    // Linkage is checked independently (receipt under the trusted receipt
+    // key, current revision under the trusted author key) and reported even
+    // when the approval itself fails, for inspection.
+    const linkage = verifyReceiptRevisionLinkage(receipt, constitution, authorKey, receiptKey);
+    chain.linkage = linkage;
+    chain.verdict = approvalChainVerdict(v.accepted, linkage);
+    result.warnings.push(...linkage.warnings);
+
+    const failure = CHAIN_FAILURE_TEXT[chain.verdict];
+    if (v.accepted && failure) {
+      // The approval is authentic (approval_valid stays true) but it is not
+      // linked to this receipt; never report the chain as valid.
+      const detail = linkage.errors.length > 0 ? ` (${linkage.errors.join("; ")})` : "";
+      result.errors.push(`Approval chain not established [${chain.verdict}]: ${failure}${detail}`);
+      result.valid = false;
+    }
+  } catch (e) {
+    refuse(`Approval verification error: ${(e as Error).message}`);
   }
 }
 
@@ -172,6 +362,10 @@ function printSummary(receipt: Record<string, unknown>, result: VerifyResult): v
   }
   if (result.approval_valid !== null) {
     console.log(`  Approval:     ${result.approval_valid ? "VALID" : "INVALID"}`);
+  }
+  if (result.approval_chain !== null) {
+    const linkage = result.approval_chain.linkage?.verdict ?? "not_evaluated";
+    console.log(`  Approval chain: ${result.approval_chain.verdict} (receipt linkage: ${linkage})`);
   }
   console.log();
 
@@ -259,8 +453,22 @@ export const verifyCommand = new Command("verify")
   .option("--public-key <path>", "Ed25519 public key for receipt signature")
   .option("--constitution <path>", "Constitution YAML for chain verification")
   .option("--constitution-public-key <path>", "Ed25519 public key for constitution signature")
-  .option("--approver-public-key <path>", "Ed25519 public key for approval signature")
-  .option("--strict", "Require receipt signature (fail if unsigned or no key)")
+  .option(
+    "--approver-public-key <path>",
+    "Trusted approver Ed25519 public key; repeat for each eligible approver",
+    (value: string, previous: string[]) => [...previous, value],
+    [] as string[],
+  )
+  .option(
+    "--approval-file <path>",
+    "Revision-bound approval sidecar to verify (requires --constitution and --constitution-public-key). " +
+      "Exits 0 only for a verified chain: receipt signed under --public-key and bound to the approved revision",
+  )
+  .option(
+    "--strict",
+    "Require a receipt signature (fail if unsigned or no key), the full pinned receipt schema " +
+      "and exact fingerprint and content digest comparisons",
+  )
   .option("--format <format>", "Output format: summary (default) or json", "summary")
   .action(async (file, opts) => {
     await runVerify(file, opts);

@@ -3,8 +3,8 @@
  *
  * Enhanced receipt generation with three deterministic hashes, embedded at
  * extensions["com.sanna.gateway"].receipt_triad (SAN-848):
- * - input_hash:     hash of the incoming request (tool + args)
- * - reasoning_hash: hash of governance reasoning (decision + checks)
+ * - input_hash:     hash of the incoming request {tool, args} (spec §7.2)
+ * - reasoning_hash: SHA-256 of the raw UTF-8 `_justification` (spec §7.2)
  * - action_hash:    at the gateway boundary this equals input_hash — the
  *                    gateway can only observe the tool call it proxied, not
  *                    what the downstream server actually executed.
@@ -13,7 +13,7 @@
  *                    sanna.gateway.receipt_v2.compute_receipt_triad.
  */
 
-import { hashObj } from "@sanna-ai/core";
+import { hashBytes, hashReceiptObj } from "@sanna-ai/core";
 import type { AuthorityDecision, CheckResult } from "@sanna-ai/core";
 
 // ── Types ────────────────────────────────────────────────────────────
@@ -28,35 +28,53 @@ export interface ReceiptTriad {
 // ── Hash computation ─────────────────────────────────────────────────
 
 /**
- * Hash of the incoming request: tool name + arguments.
+ * Hash of the incoming request (spec §7.2):
+ * SHA-256 of canonical `{"tool": toolName, "args": args}` with the
+ * `_justification` argument removed -- the same object the gateway records
+ * at `inputs.tool` / `inputs.args`, so verifiers can recompute it. Mirrors
+ * Python's compute_receipt_triad. (Earlier releases hashed
+ * `{tool_name, arguments}`; verifiers still recognise that historical shape.)
+ *
+ * Receipt evidence over caller-supplied argument names, so it uses the
+ * receipt canonical encoding (spec §3.1 UTF-8 key order, Python
+ * `sort_keys=True`) rather than `hashObj`'s UTF-16 order.
  */
 export function computeInputHash(
   toolName: string,
   args: Record<string, unknown>,
 ): string {
-  return hashObj({ tool_name: toolName, arguments: args });
+  const argsClean = Object.fromEntries(
+    Object.entries(args).filter(([k]) => k !== "_justification"),
+  );
+  return hashReceiptObj({ tool: toolName, args: argsClean });
 }
 
 /**
- * Hash of governance reasoning: authority decision, check results,
- * and optional justification.
+ * Receipt triad `reasoning_hash` (spec §7.2): SHA-256 over the literal
+ * UTF-8 bytes of the extracted `_justification` string, or over the empty
+ * bytes when absent. Bare 64 lower-hex. No canonical JSON, Unicode
+ * normalization, trimming or line-ending transformation is applied (unlike
+ * `hashContent`). Mirrors Python's sanna.gateway.receipt_v2
+ * compute_receipt_triad.
+ */
+export function computeJustificationHash(justification?: string): string {
+  return hashBytes(Buffer.from(justification ?? "", "utf-8"));
+}
+
+/**
+ * Receipt triad `reasoning_hash` (spec §7.2).
+ *
+ * The call shape is kept for source compatibility; the result depends only
+ * on `justification` and equals `computeJustificationHash(justification)`.
+ * The authority decision and check results do not contribute -- the signed
+ * receipt's checks are covered by its fingerprints, not by this hash.
  */
 export function computeReasoningHash(
-  authorityDecision: AuthorityDecision,
-  checkResults: CheckResult[],
+  _authorityDecision: AuthorityDecision,
+  _checkResults: CheckResult[],
   justification?: string,
 ): string {
-  return hashObj({
-    decision: authorityDecision.decision,
-    reason: authorityDecision.reason,
-    boundary_type: authorityDecision.boundary_type,
-    checks: checkResults.map((c) => ({
-      check_id: c.check_id,
-      passed: c.passed,
-      severity: c.severity,
-    })),
-    justification: justification ?? null,
-  });
+  return computeJustificationHash(justification);
 }
 
 /**

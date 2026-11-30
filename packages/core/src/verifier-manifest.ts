@@ -14,6 +14,18 @@ const ANOMALY_CAPABILITY_FIELD: Record<string, string> = {
   api_invocation_anomaly: "attempted_endpoint",
 };
 
+// Documented inputs.query shapes for anomaly receipts: "<prefix><capability>".
+// Emitters: gateway "tools/call name=", CLI "subprocess name=", HTTP
+// "api endpoint=" (TypeScript) / "http endpoint=" (Python). Under content_mode
+// redacted / hashes_only the capability part MUST carry the same treated value
+// as the com.sanna.anomaly attempted_* field (spec 2.22.5). Mirrors Python
+// verify_manifest._ANOMALY_QUERY_PREFIXES.
+const ANOMALY_QUERY_PREFIXES: Record<string, readonly string[]> = {
+  invocation_anomaly: ["tools/call name="],
+  cli_invocation_anomaly: ["subprocess name="],
+  api_invocation_anomaly: ["http endpoint=", "api endpoint="],
+};
+
 const ANOMALY_SURFACE_NAME: Record<string, string> = {
   invocation_anomaly: "mcp",
   cli_invocation_anomaly: "cli",
@@ -32,6 +44,12 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 const CROSS_RECEIPT_SKIP_MSG =
   "Cross-receipt parent resolution requires receipt set; use verify_receipt_set";
+
+/** Checks that only verifyReceiptSet can resolve. Mirrors Python CROSS_RECEIPT_CHECK_NAMES. */
+export const CROSS_RECEIPT_CHECK_NAMES: ReadonlySet<string> = new Set([
+  "anomaly_parent_receipts_resolves_to_session_manifest",
+  "anomaly_attempted_capability_in_parent_suppressed_or_absent",
+]);
 
 // -- Helper: Check 8 --
 
@@ -136,6 +154,123 @@ function isValidRedactionMarker(value: unknown, contentMode: string): boolean {
   return true;  // "full" / null / undefined: any value passes (defensive).
 }
 
+/**
+ * Exact spec section 2.11.1 marker object: exactly `{__redacted__: true,
+ * original_hash: "<64 lowercase hex>"}` (schema RedactionMarker is
+ * additionalProperties:false). Extra keys or arrays are never markers.
+ * Mirrors Python verify._is_redaction_marker. Internal (not re-exported).
+ */
+export function isExactRedactionMarker(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length !== 2 || !keys.includes("__redacted__") || !keys.includes("original_hash")) {
+    return false;
+  }
+  if (obj.__redacted__ !== true) return false;
+  const oh = obj.original_hash;
+  return typeof oh === "string" && /^[a-f0-9]{64}$/.test(oh);
+}
+
+function isAnomalyQueryEvent(eventType: unknown): eventType is string {
+  return (
+    typeof eventType === "string" &&
+    Object.prototype.hasOwnProperty.call(ANOMALY_QUERY_PREFIXES, eventType)
+  );
+}
+
+/**
+ * Does an anomaly receipt's `inputs.query` honour spec 2.22.5 name treatment?
+ * Mirrors Python verify_manifest.anomaly_query_is_treated.
+ *
+ * Only constrains content_mode redacted / hashes_only anomaly receipts.
+ * Accepted: absent / null / "" query; an exact 2.11.1 marker; or
+ * `<documented prefix><treated>` where `<treated>` is valid for the mode and,
+ * when the com.sanna.anomaly capability field is present, equals it.
+ */
+export function anomalyQueryIsTreated(receipt: Record<string, unknown>): boolean {
+  const rawMode = receipt.content_mode;
+  if (rawMode !== "redacted" && rawMode !== "hashes_only") return true;
+  const contentMode: string = rawMode as string;
+  const eventType = receipt.event_type;
+  if (!isAnomalyQueryEvent(eventType)) return true;
+  const prefixes = ANOMALY_QUERY_PREFIXES[eventType];
+  const inputs = receipt.inputs;
+  const query =
+    typeof inputs === "object" && inputs !== null && !Array.isArray(inputs)
+      ? (inputs as Record<string, unknown>).query
+      : undefined;
+  if (query === undefined || query === null || query === "") return true;
+  if (isExactRedactionMarker(query)) return true;
+  if (typeof query !== "string") return false;
+  const extensions = receipt.extensions;
+  const anomalyExt =
+    typeof extensions === "object" && extensions !== null
+      ? (extensions as Record<string, unknown>)["com.sanna.anomaly"]
+      : undefined;
+  const expected =
+    typeof anomalyExt === "object" && anomalyExt !== null
+      ? (anomalyExt as Record<string, unknown>)[ANOMALY_CAPABILITY_FIELD[eventType]]
+      : undefined;
+  for (const prefix of prefixes) {
+    if (query.startsWith(prefix)) {
+      const treated = query.slice(prefix.length);
+      if (!isValidRedactionMarker(treated, contentMode)) return false;
+      return expected === undefined || expected === null || treated === expected;
+    }
+  }
+  return false;
+}
+
+/** null / undefined, "" or an exact spec 2.11.1 marker: carries no raw content. */
+function isRetentionFree(value: unknown): boolean {
+  return value === null || value === undefined || value === "" || isExactRedactionMarker(value);
+}
+
+/**
+ * Paths where a name-protected event (session_manifest / *_invocation_anomaly)
+ * retains call content (shape only; callers gate on content_mode). Mirrors
+ * Python verify_manifest.protected_event_retained_paths.
+ *
+ * Genuine emitter shapes (Python and TypeScript, every surface): inputs is
+ * `query` plus optionally `context` (null); outputs is `response` (null / "")
+ * or `content` (null). Every inputs value other than `query` and every outputs
+ * value must be null, "" or an exact 2.11.1 marker; anything else (e.g.
+ * stringified attempted arguments in inputs.context) is reported. The
+ * session_manifest query must be absent, "", "session_manifest" or an exact
+ * marker; the anomaly query is judged by anomalyQueryIsTreated. An absent /
+ * null container retains nothing; a non-object container is reported whole.
+ * Paths are reported in sorted key order (cross-SDK deterministic).
+ */
+export function protectedEventRetainedPaths(receipt: Record<string, unknown>): string[] {
+  const eventType = receipt.event_type;
+  const isManifest = eventType === "session_manifest";
+  if (!isManifest && !(typeof eventType === "string" && VALID_ANOMALY_EVENT_TYPES.has(eventType))) {
+    return [];
+  }
+  const paths: string[] = [];
+  for (const section of ["inputs", "outputs"] as const) {
+    const container = receipt[section];
+    if (container === null || container === undefined) continue;
+    if (typeof container !== "object" || Array.isArray(container)) {
+      paths.push(section);
+      continue;
+    }
+    const obj = container as Record<string, unknown>;
+    for (const key of Object.keys(obj).sort()) {
+      const value = obj[key];
+      if (section === "inputs" && key === "query") {
+        if (isManifest && !(value === "session_manifest" || isRetentionFree(value))) {
+          paths.push("inputs.query");
+        }
+        continue;
+      }
+      if (!isRetentionFree(value)) paths.push(`${section}.${key}`);
+    }
+  }
+  return paths;
+}
+
 function checkRedactionMarkersCorrect(receipt: Record<string, unknown>): Check[] {
   const checks: Check[] = [];
   const contentMode = receipt.content_mode as string | null | undefined;
@@ -193,6 +328,39 @@ function checkRedactionMarkersCorrect(receipt: Record<string, unknown>): Check[]
           ),
         });
       }
+    }
+  }
+
+  // Anomaly inputs.query must not duplicate the protected name in cleartext
+  // (spec 2.22.5 name treatment applied to the documented query shape).
+  if (isAnomalyQueryEvent(receipt.event_type) && !anomalyQueryIsTreated(receipt)) {
+    checks.push({
+      name: "redaction_markers_correct",  // SNAKE_CASE for cross-SDK parity with Python
+      status: "FAIL",
+      message: (
+        `anomaly inputs.query does not carry the ${contentMode} ` +
+        "treated capability name (expected '<documented prefix><treated " +
+        "value matching the com.sanna.anomaly field>', a spec section " +
+        "2.11.1 marker, or no query)"
+      ),
+    });
+  }
+
+  // Protected events must not retain the attempted call's arguments/output
+  // (or an undocumented manifest query) alongside the treated name.
+  if (contentMode === "redacted" || contentMode === "hashes_only") {
+    const eventType = receipt.event_type as string;
+    for (const path of protectedEventRetainedPaths(receipt)) {
+      checks.push({
+        name: "redaction_markers_correct",  // SNAKE_CASE for cross-SDK parity with Python
+        status: "FAIL",
+        message: (
+          `${eventType} receipt retains call content at ${path} under ` +
+          `content_mode=${contentMode} (protected events carry only the ` +
+          "documented inputs.query; every other inputs/outputs value must " +
+          "be null, \"\" or an exact spec section 2.11.1 marker)"
+        ),
+      });
     }
   }
 

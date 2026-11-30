@@ -15,18 +15,22 @@ import crypto, { type KeyObject } from "node:crypto";
 
 import {
   loadConstitution,
-  verifyConstitutionSignature,
+  ConstitutionApprovalError,
+  computeConstitutionRevision,
+  buildReceiptConstitutionRef,
+  computeConstitutionHash,
   evaluateAuthority,
   generateReceipt,
   signReceipt,
-  runCoherenceChecks,
+  checkC2ConstitutionalAlignment,
+  checkC4OutputConsistency,
+  checkC5ConstraintSatisfaction,
   loadPrivateKey,
   loadPublicKey,
   ReceiptStore,
   LocalSQLiteSink,
   generateManifest,
   redactAttemptedField,
-  applyRedaction,
 } from "@sanna-ai/core";
 import type {
   Constitution,
@@ -35,11 +39,15 @@ import type {
   CheckResult,
   ReceiptSink,
   ContentMode,
-  RedactionConfig,
+  ConstitutionRevision,
 } from "@sanna-ai/core";
 
-import type { GatewayConfig, DownstreamConfig } from "./config.js";
-import { resolveToolPolicy } from "./config.js";
+import type { GatewayConfig, DownstreamConfig, CallReceiptPrivacy } from "./config.js";
+import {
+  resolveToolPolicy,
+  resolveReceiptPrivacySettings,
+  GatewayConfigError,
+} from "./config.js";
 import { DownstreamConnection } from "./downstream.js";
 import type { ToolInfo, ToolCallResult } from "./downstream.js";
 import { EscalationStore } from "./escalation.js";
@@ -57,10 +65,14 @@ import { deliverTokenViaWebhook } from "./webhook.js";
 import { deliverTokenToFile } from "./file-delivery.js";
 import {
   computeInputHash,
-  computeReasoningHash,
+  computeJustificationHash,
   buildReceiptTriad,
 } from "./receipt-v2.js";
 import type { ReceiptTriad } from "./receipt-v2.js";
+import {
+  buildGatewayReceiptContent,
+  hashesOnlyContentOmission,
+} from "./receipt-redaction.js";
 
 // ── Meta-tool names ──────────────────────────────────────────────────
 
@@ -102,6 +114,20 @@ function configModeToEnforcementLevel(
     return result;
 }
 
+/**
+ * The downstream output text suitable for the output checks: a successful result made
+ * only of text blocks with non-blank text. Anything else (error results,
+ * non-text content, empty output) returns null and is not content-checked.
+ */
+function observedOutputText(result: ToolCallResult | null): string | null {
+  if (!result || result.isError || result.content.length === 0) return null;
+  if (!result.content.every((c) => c.type === "text" && typeof c.text === "string")) {
+    return null;
+  }
+  const text = result.content.map((c) => c.text as string).join("\n");
+  return text.trim() ? text : null;
+}
+
 // ── SannaGateway ─────────────────────────────────────────────────────
 
 export class SannaGateway {
@@ -111,11 +137,16 @@ export class SannaGateway {
   private _constitution!: Constitution;
   private _signingKey: KeyObject | null = null;
   private _publicKey: KeyObject | null = null;
+  // constitution_ref for every gateway-generated receipt, built once in
+  // start(). See _buildConstitutionRef.
+  private _constitutionRef: Record<string, unknown> | null = null;
   private _receiptStore: ReceiptStore | null = null;
   private _receiptSink: ReceiptSink | null = null;
   private _escalationStore: EscalationStore | null = null;
-  private _redactionConfig: RedactionConfig | undefined;
   private _contentMode: ContentMode = null;
+  // Effective call-receipt privacy (receipts.content_mode + redaction.*),
+  // resolved once at start(); see resolveCallReceiptPrivacy.
+  private _callPrivacy: CallReceiptPrivacy = { kind: "raw", contentMode: null };
   private _workflowId: string | null = null;
   private _agentSessionId: string = "";
   private _escalationReceiptFingerprints = new Map<string, string>();
@@ -137,6 +168,10 @@ export class SannaGateway {
   }> = [];
 
   constructor(config: GatewayConfig, receiptSink?: ReceiptSink) {
+    // Fail closed on invalid receipt privacy settings before anything else is
+    // built (programmatic configs bypass loadGatewayConfig). Re-checked at the
+    // top of start() in case the caller mutated the config in between.
+    resolveReceiptPrivacySettings(config);
     this._config = config;
     this._receiptSink = receiptSink ?? null;
     this._server = new Server(
@@ -149,39 +184,46 @@ export class SannaGateway {
    * Initialize all components and start the MCP server.
    */
   async start(): Promise<void> {
+    // 0. Receipt privacy (receipts.content_mode + redaction.*): validated
+    // exactly as requested and resolved BEFORE any sink/store is constructed
+    // or any downstream is connected. Throws GatewayConfigError on unknown or
+    // non-string modes/fields, non-boolean redaction.enabled, or a
+    // contradictory content_mode / redaction combination.
+    const privacy = resolveReceiptPrivacySettings(this._config);
+    this._contentMode = privacy.contentMode;
+    this._callPrivacy = privacy.call;
+
     // 1. Load constitution
     this._constitution = loadConstitution(this._config.constitution.path);
 
-    // 2. Load keys
-    if (this._config.constitution.signing_key_path) {
-      this._signingKey = loadPrivateKey(
-        this._config.constitution.signing_key_path,
-      );
+    // 2. Keys: rebuilt on every start so no trust or signing config carries
+    // over from a previous one. A configured author key that cannot be loaded
+    // is a config error in every mode (never treated as "no key configured").
+    const { signing_key_path, public_key_path } = this._config.constitution;
+    this._signingKey = null;
+    this._publicKey = null;
+    if (signing_key_path) {
+      this._signingKey = loadPrivateKey(signing_key_path);
     }
-    if (this._config.constitution.public_key_path) {
-      this._publicKey = loadPublicKey(
-        this._config.constitution.public_key_path,
-      );
-    }
-
-    // 2b. Verify constitution signature
-    if (this._publicKey) {
-      const sigValid = verifyConstitutionSignature(
-        this._constitution,
-        this._publicKey,
-      );
-      if (!sigValid) {
-        if (this._config.enforcement.mode === "enforced") {
-          throw new Error(
-            "Constitution signature verification failed (enforced mode requires valid signature)",
-          );
-        }
-        process.stderr.write(
-          "[sanna-gateway] WARNING: Constitution signature verification failed\n",
+    if (public_key_path) {
+      try {
+        this._publicKey = loadPublicKey(public_key_path);
+      } catch (err) {
+        throw new GatewayConfigError(
+          `constitution.public_key_path '${public_key_path}' could not be loaded as an ` +
+            `Ed25519 public key: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
-    // If no public key configured, skip signature verification (opt-in feature)
+
+    // 2b. Authenticate the running policy BEFORE any receipt store,
+    // escalation store or downstream is created.
+    this._constitutionRef = this._buildConstitutionRef();
+    const revision = this._authenticatePolicy(this._constitutionRef);
+    const policyState = revision
+      ? `authenticated (${revision.signature_scheme}, author ${revision.author_key_id.slice(0, 16)}, ` +
+        `revision ${revision.revision_digest.slice(0, 16)})`
+      : "unauthenticated";
 
     // 3. Receipt store / sink
     if (this._config.receipts?.store_path) {
@@ -197,10 +239,7 @@ export class SannaGateway {
       );
     }
 
-    // 3b. Content mode
-    if (this._config.receipts?.content_mode) {
-      this._contentMode = this._config.receipts.content_mode;
-    }
+    // 3b. Content mode: resolved and validated in step 0.
 
     // 3c. Session workflow ID
     this._workflowId = `gw-${crypto.randomUUID()}`;
@@ -215,10 +254,7 @@ export class SannaGateway {
       });
     }
 
-    // 5. Redaction config
-    if (this._config.redaction) {
-      this._redactionConfig = this._config.redaction;
-    }
+    // 5. Call-receipt privacy: resolved and validated in step 0.
 
     // 6. Connect to downstreams
     for (const dsConfig of this._config.downstreams) {
@@ -320,8 +356,73 @@ export class SannaGateway {
 
     process.stderr.write(
       `[sanna-gateway] started: ${this._downstreams.size} downstreams, ` +
-      `${this._allTools.length} tools, mode=${this._config.enforcement.mode}\n`,
+      `${this._allTools.length} tools, mode=${this._config.enforcement.mode}, ` +
+      `policy=${policyState}\n`,
     );
+  }
+
+  /**
+   * Startup policy gate. Any mode other than explicit "advisory" /
+   * "permissive" requires constitution.public_key_path and a
+   * constitution_sig_v2 author signature verifying under it
+   * (computeConstitutionRevision), and throws otherwise. Advisory /
+   * permissive always start and warn; receipts record what `ref` (from
+   * buildReceiptConstitutionRef) established. Returns the authenticated
+   * revision, or null.
+   */
+  private _authenticatePolicy(ref: Record<string, unknown>): ConstitutionRevision | null {
+    const mode = this._config.enforcement.mode;
+    const enforced = mode !== "advisory" && mode !== "permissive";
+    const fix =
+      "Sign it with `sanna sign <constitution> --private-key <author-key>` and set " +
+      "constitution.public_key_path to the author's public key, or set enforcement.mode " +
+      "to 'advisory' or 'permissive' explicitly to run an unauthenticated policy.";
+    if (enforced && !this._publicKey) {
+      throw new GatewayConfigError(
+        `enforcement.mode '${mode}' requires constitution.public_key_path (the trusted ` +
+          `constitution author's Ed25519 public key). ${fix}`,
+      );
+    }
+
+    let problem: string;
+    switch (ref.signature_verified) {
+      case "no_signature":
+        problem = "Constitution signature verification failed: the constitution is unsigned.";
+        break;
+      case null:
+        problem = "No constitution.public_key_path is configured; the author signature was not checked.";
+        break;
+      case false:
+        problem = "Constitution signature verification failed under constitution.public_key_path.";
+        break;
+      default:
+        try {
+          const rev = computeConstitutionRevision(this._constitution, this._publicKey!);
+          if (
+            ref.scheme !== rev.signature_scheme ||
+            ref.key_id !== rev.author_key_id ||
+            ref.policy_hash !== rev.policy_hash
+          ) {
+            throw new Error(
+              "Receipt constitution_ref does not match the authenticated constitution revision",
+            );
+          }
+          return rev;
+        } catch (err) {
+          if (!(err instanceof ConstitutionApprovalError)) throw err;
+          problem =
+            `The author signature verifies (scheme '${String(ref.scheme)}') but does not ` +
+            `authenticate the exact active revision: ${err.message} Legacy ` +
+            "constitution_sig_v1 signatures remain valid for archival verification only.";
+        }
+    }
+
+    if (enforced) throw new Error(`${problem} Enforced mode refuses to start. ${fix}`);
+    process.stderr.write(
+      `[sanna-gateway] WARNING: ${problem} Running in ${mode} mode without an authenticated ` +
+        `revision (receipts record signature_verified=${JSON.stringify(ref.signature_verified)}).\n`,
+    );
+    return null;
   }
 
   /**
@@ -560,11 +661,17 @@ export class SannaGateway {
     // b. Extract justification
     const { justification, cleanArgs } = extractJustification(rawArgs);
 
-    // c. (redaction is applied at the receipt level, not on raw args)
+    // c. (redaction is applied at the receipt level, not on raw args; see
+    //    buildGatewayReceiptContent in _buildReceipt)
     const processedArgs = cleanArgs;
 
-    // d. Compute input hash for receipt triad
-    const inputHash = computeInputHash(parsed.tool, processedArgs);
+    // d. Receipt Triad: one per call. reasoning_hash is the raw UTF-8
+    //    SHA-256 of the extracted _justification (spec §7.2), independent of
+    //    the decision and of the checks a receipt records.
+    const triad = buildReceiptTriad(
+      computeInputHash(parsed.tool, processedArgs),
+      computeJustificationHash(justification),
+    );
 
     // e. Evaluate authority
     const authorityDecision = evaluateAuthority(
@@ -605,20 +712,6 @@ export class SannaGateway {
       };
     }
 
-    // Run coherence checks
-    const checkResults = runCoherenceChecks(
-      processedArgs,
-      "pending",
-      this._constitution,
-    );
-
-    // Compute reasoning hash
-    const reasoningHash = computeReasoningHash(
-      effectiveDecision,
-      checkResults,
-      justification,
-    );
-
     // g. Execute based on decision
     let toolResult: ToolCallResult | null = null;
     let wasAllowed = false;
@@ -626,12 +719,11 @@ export class SannaGateway {
     switch (effectiveDecision.decision) {
       case "halt": {
         // DENY — do not forward
-        const triad = buildReceiptTriad(inputHash, reasoningHash);
         const receipt = this._buildReceipt(
           parsed.tool,
           processedArgs,
           effectiveDecision,
-          checkResults,
+          [],
           null,
           false,
           wasEscalated,
@@ -672,12 +764,11 @@ export class SannaGateway {
               this._constitution.identity?.agent_name ?? "unknown",
             );
 
-            const triad = buildReceiptTriad(inputHash, reasoningHash);
             const receipt = this._buildReceipt(
               parsed.tool,
               processedArgs,
               effectiveDecision,
-              checkResults,
+              [],
               null,
               false,
               false,
@@ -851,11 +942,29 @@ export class SannaGateway {
       };
     }
 
-    // h. Process result (redaction applied at receipt level after construction)
+    // h. Process result (redaction applied to a detached receipt copy in
+    //    _buildReceipt; the agent still receives the raw result)
     const processedResult = toolResult;
 
-    // i. Generate receipt with triad
-    const triad = buildReceiptTriad(inputHash, reasoningHash);
+    // i. Only the checks whose inputs the gateway actually observes: C2, C4
+    //    and C5 over the observed downstream output against the loaded
+    //    policy. C1 (context) and C3 (query) need inputs not visible at this
+    //    boundary, so they are not run and not recorded -- checks_passed /
+    //    checks_failed count evaluated checks only (spec 2.4). Without a
+    //    suitable text output nothing is checked: authority-only receipt.
+    const outputText = observedOutputText(processedResult);
+    const checkOpts =
+      outputText === null ? null : { output: outputText, constitution: this._constitution };
+    const checkResults =
+      checkOpts === null
+        ? []
+        : this._privacySafeChecks([
+            checkC2ConstitutionalAlignment(checkOpts),
+            checkC4OutputConsistency(checkOpts),
+            checkC5ConstraintSatisfaction(checkOpts),
+          ]);
+
+    // j. Generate receipt with triad
     const receipt = this._buildReceipt(
       parsed.tool,
       processedArgs,
@@ -931,46 +1040,92 @@ export class SannaGateway {
     // extensions, but this spreads {"com.sanna.gateway": {...}} rather than
     // assigning it outright so a future addition to that namespace merges
     // instead of clobbering.
+    // Call-receipt privacy (spec 2.11 / 2.14) on the fields the gateway
+    // actually emits (inputs.args / outputs.content), applied BEFORE
+    // generateReceipt so context_hash, output_hash and both fingerprints are
+    // computed over the treated content (markers), or over the original
+    // content for hashes_only, and before signing / persistence / export
+    // (SEC-1). The live args and result are not mutated (raw semantics for
+    // downstream, escalation and the agent-visible response).
+    const { inputs, outputs, redactedFields, stripAfterDigest, contentMode } =
+      buildGatewayReceiptContent(
+        toolName,
+        args,
+        result ? result.content : null,
+        this._callPrivacy,
+      );
+
     const extensions: Record<string, unknown> = {
       "com.sanna.gateway": {
         receipt_triad: triad,
+        // hashes_only: signed declaration that content was omitted and the
+        // retained digests cannot be independently recomputed.
+        ...(stripAfterDigest ? { content_omission: hashesOnlyContentOmission() } : {}),
       },
     };
 
+    // Spec 2.16.2: with no checks only the authority decision was evaluated,
+    // so the receipt's evidence is the enforcement record -- emitted even for
+    // an allowed call ("allowed" keeps status PASS, as before).
+    const authorityOnly = checks.length === 0;
+    const declaredInvariantIds = this._constitution.invariants.map((inv) => inv.id);
+
     const receipt = generateReceipt({
       correlation_id: correlationId,
-      inputs: { tool: toolName, args },
-      outputs: result ? { content: result.content } : { content: null },
+      inputs,
+      outputs,
       checks,
-      enforcement: wasAllowed
-        ? undefined
-        : {
-            action: normalizedAction,
-            reason: decision.reason,
-            failed_checks: checks
-              .filter((c) => !c.passed)
-              .map((c) => c.check_id),
-            enforcement_mode: configModeToEnforcementLevel(this._config.enforcement.mode),
-            timestamp: new Date().toISOString(),
-          },
+      enforcement:
+        wasAllowed && !authorityOnly
+          ? undefined
+          : {
+              action: wasAllowed ? "allowed" : normalizedAction,
+              reason: decision.reason,
+              failed_checks: checks
+                .filter((c) => !c.passed)
+                .map((c) => c.check_id),
+              enforcement_mode: configModeToEnforcementLevel(this._config.enforcement.mode),
+              timestamp: new Date().toISOString(),
+            },
       parent_receipts: parentReceipts,
       workflow_id: this._workflowId,
-      content_mode: this._contentMode,
-      content_mode_source: this._contentMode ? "local_config" : null,
+      constitution_ref: this._receiptConstitutionRef(),
+      content_mode: contentMode,
+      content_mode_source: contentMode ? "local_config" : null,
       enforcementSurface: "gateway",
-      invariantsScope: "full",
+      // Spec 2.16.2: with checks, the scope is never "full" -- the gateway
+      // observes no reasoning context or instruction, so C1/C3 are not run.
+      // With declared custom invariants generateReceipt derives "limited"
+      // plus com.sanna.coverage (C2/C4/C5 carry no triggered_by, so each
+      // declared invariant is reported not executed); with none there is
+      // nothing to enumerate, so "limited" is asserted directly (a caller
+      // floor, honored unchanged).
+      invariantsScope: authorityOnly
+        ? "authority_only"
+        : declaredInvariantIds.length === 0
+          ? "limited"
+          : "full",
+      declaredInvariantIds,
       agent_identity: { agent_session_id: this._agentSessionId },
       extensions,
     });
 
-    let mutableReceipt = receipt as Record<string, unknown>;
+    const mutableReceipt = receipt as Record<string, unknown>;
 
-    // Apply redaction markers BEFORE signing (SEC-1)
-    if (this._redactionConfig?.enabled) {
-      const [redactedReceipt] = applyRedaction(mutableReceipt, this._redactionConfig);
-      mutableReceipt = redactedReceipt;
-      mutableReceipt.content_mode = "redacted";
-      mutableReceipt.content_mode_source = "local_config";
+    // hashes_only (spec 2.14): strip content to the schema-required empty
+    // containers. context_hash / output_hash (fingerprint inputs) already hold
+    // the honest digests of the original content, so both fingerprints stay
+    // valid; the signature below covers the stripped receipt.
+    if (stripAfterDigest) {
+      mutableReceipt.inputs = {};
+      mutableReceipt.outputs = {};
+    }
+
+    // Spec 2.11.2: declare exactly the paths that hold markers; absent when
+    // nothing was redacted. Metadata (not a fingerprint field) but covered by
+    // the Ed25519 signature applied below.
+    if (redactedFields.length > 0) {
+      mutableReceipt.redacted_fields = redactedFields;
     }
 
     // Sign if configured
@@ -985,11 +1140,48 @@ export class SannaGateway {
     return mutableReceipt;
   }
 
+  /**
+   * constitution_ref (spec 2.6) for the running constitution via core's
+   * buildReceiptConstitutionRef under the configured author key:
+   * signature_verified is true / false, null (no key, not checked) or
+   * "no_signature". A stored policy_hash is carried verbatim; only an
+   * unsigned constitution without one gets computeConstitutionHash of the
+   * running policy, still marked "no_signature".
+   */
+  private _buildConstitutionRef(): Record<string, unknown> {
+    const c = this._constitution;
+    const ref = buildReceiptConstitutionRef(c, this._publicKey);
+    const stored = c.policy_hash;
+    if (ref.signature_verified === "no_signature" && (typeof stored !== "string" || stored === "")) {
+      ref.policy_hash = computeConstitutionHash(c);
+    }
+    return ref;
+  }
+
+  /**
+   * Check evidence can quote output content (C2 lists matched output words).
+   * When call-receipt privacy protects the output (hashes_only, or markers
+   * covering result_text), evidence is withheld; check_id / passed /
+   * severity (the reasoning-hash inputs) and the count-only details stay.
+   */
+  private _privacySafeChecks(checks: CheckResult[]): CheckResult[] {
+    const p = this._callPrivacy;
+    const outputProtected =
+      p.kind === "hashes_only" || (p.kind === "markers" && p.fields.includes("result_text"));
+    return outputProtected ? checks.map((c) => ({ ...c, evidence: null })) : checks;
+  }
+
+  /** Per-receipt copy of the startup constitution_ref (never shared/mutated). */
+  private _receiptConstitutionRef(): Record<string, unknown> | undefined {
+    return this._constitutionRef ? { ...this._constitutionRef } : undefined;
+  }
+
   private async _emitSessionManifest(): Promise<boolean> {
     // Use originalName so evaluateAuthority can match against constitution patterns.
     // Namespaced names (e.g. "echo_echo") normalize differently from "echo" and
     // would not match constitution entries like cannot_execute: ["echo"].
     const mcpToolNames = this._allTools.map((t) => t.originalName);
+    const constitutionRef = this._receiptConstitutionRef();
 
     try {
       const manifestExt = generateManifest(
@@ -1008,6 +1200,7 @@ export class SannaGateway {
         checks: [],
         status: "PASS",
         workflow_id: this._workflowId,
+        constitution_ref: constitutionRef,
         content_mode: this._contentMode,
         content_mode_source: this._contentMode ? "local_config" : null,
         enforcementSurface: "gateway",
@@ -1046,6 +1239,7 @@ export class SannaGateway {
           checks: [],
           status: "FAIL",
           workflow_id: this._workflowId,
+          constitution_ref: this._receiptConstitutionRef(),
           content_mode: this._contentMode,
           content_mode_source: this._contentMode ? "local_config" : null,
           enforcementSurface: "gateway",
@@ -1054,9 +1248,12 @@ export class SannaGateway {
           event_type: "session_manifest",
           agent_identity: { agent_session_id: this._agentSessionId },
         }) as Record<string, unknown>;
-        if (!this._manifestFullFingerprint) {
-          this._manifestFullFingerprint = failReceipt.full_fingerprint as string;
-        }
+        // Reaching this catch means the primary manifest was never handed to
+        // the sink (signing or synchronous persistence threw), even if its
+        // fingerprint was already captured above. invocation_anomaly receipts
+        // must chain to the session_manifest actually emitted -- this FAIL
+        // receipt -- or their parent_receipts can never resolve (spec 6.7).
+        this._manifestFullFingerprint = failReceipt.full_fingerprint as string;
         this._storeReceipt(failReceipt);
       } catch (failErr) {
         console.error(`session_manifest FAIL receipt also failed: ${failErr}`);
@@ -1069,13 +1266,19 @@ export class SannaGateway {
     const correlationId = `anomaly-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const timestamp = new Date().toISOString();
 
+    // Spec 2.22.5: the attempted name is protected under redacted /
+    // hashes_only. inputs.query must carry the same treated value as
+    // attempted_tool, not a cleartext duplicate.
+    const treatedAttemptedTool = redactAttemptedField(attemptedTool, this._contentMode);
+
     const receipt = generateReceipt({
       correlation_id: correlationId,
-      inputs: { query: `tools/call name=${attemptedTool}` },
+      inputs: { query: `tools/call name=${treatedAttemptedTool}` },
       outputs: { response: "" },
       checks: [],
       status: "FAIL",
       parent_receipts: [this._manifestFullFingerprint!],
+      constitution_ref: this._receiptConstitutionRef(),
       enforcementSurface: "gateway",
       invariantsScope: "authority_only",
       event_type: "invocation_anomaly",
@@ -1088,7 +1291,7 @@ export class SannaGateway {
       },
       extensions: {
         "com.sanna.anomaly": {
-          attempted_tool: redactAttemptedField(attemptedTool, this._contentMode),
+          attempted_tool: treatedAttemptedTool,
           suppression_basis: "session_manifest",
         },
       },

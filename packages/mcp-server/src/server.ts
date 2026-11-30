@@ -22,6 +22,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 
 import { readFileSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
 
 import {
   evaluateAuthority,
@@ -38,11 +39,15 @@ import {
   exportDriftReport,
   loadPublicKey,
   loadPrivateKey,
-  getKeyId,
   runCoherenceChecks,
   runAllInvariantChecks,
-  verifyApproval,
-  isApprovalExpired,
+  verifyConstitutionApproval,
+  isConstitutionApprovalEnvelope,
+  inspectApprovalSidecar,
+  buildReceiptConstitutionRef,
+  verifyReceiptRevisionLinkage,
+  approvalChainVerdict,
+  classifyEmbeddedApprovalClaim,
   verifyIdentityClaim,
   SPEC_VERSION,
   CHECKS_VERSION,
@@ -51,10 +56,12 @@ import {
 import type {
   Constitution,
   CheckResult,
-  ApprovalRequest,
   IdentityClaim,
+  ApprovalChainVerdict,
+  ReceiptRevisionLinkage,
 } from "@sanna-ai/core";
 
+import { createPublicKey } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 
 // ── Size guards ─────────────────────────────────────────────────────
@@ -125,7 +132,11 @@ const TOOLS = [
     description:
       "Generate a Sanna governance receipt from query/context/response. " +
       "Runs C1-C5 coherence checks and constitutional invariant checks. " +
-      "Optionally signs the receipt with a private key.",
+      "When the server is configured with an operator signing key, the receipt is " +
+      "signed only after the server-pinned constitution verifies against the " +
+      "server-pinned trusted author key; per-request trust paths must match the " +
+      "pinned configuration. Without operator signing configured, returns an " +
+      "unsigned inspection receipt.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -144,15 +155,16 @@ const TOOLS = [
         },
         constitution_path: {
           type: "string",
-          description: "Path to constitution YAML (optional)",
-        },
-        signing_key_path: {
-          type: "string",
-          description: "Path to Ed25519 private key for signing (optional)",
+          description:
+            "Path to constitution YAML (optional). When operator signing is " +
+            "configured, must match the server-pinned constitution path.",
         },
         public_key_path: {
           type: "string",
-          description: "Path to public key for constitution signature verification (optional)",
+          description:
+            "Path to public key for constitution signature verification (optional). " +
+            "When operator signing is configured, must match the server-pinned " +
+            "trusted author key path.",
         },
         agent_model: {
           type: "string",
@@ -189,7 +201,10 @@ const TOOLS = [
         },
         public_key_path: {
           type: "string",
-          description: "Path to Ed25519 public key for signature verification (optional)",
+          description:
+            "Path to Ed25519 public key for signature verification (optional). " +
+            "If omitted and operator signing is configured, the pinned operator " +
+            "signer's public key is used.",
         },
       },
       required: ["receipt_json"],
@@ -357,8 +372,19 @@ const TOOLS = [
   {
     name: "sanna_check_constitution_approval",
     description:
-      "Check the approval status of a constitution. Returns approval count, " +
-      "status, expiry, and individual approver details.",
+      "Check the approval status of a constitution. approval_valid=true only when a " +
+      "revision-bound approval sidecar verifies against the current author-signed " +
+      "constitution, a trusted author key, and a quorum of distinct trusted approver " +
+      "keys within an unexpired window; status is that sidecar's state. Legacy or " +
+      "unverified sidecars are returned as unauthenticated diagnostics only. " +
+      "Without receipt_json, scope=approval_only, chain_verdict=approval_only, " +
+      "accepted equals approval_valid, and nothing is claimed about any receipt. " +
+      "With receipt_json, scope=receipt_chain and accepted=true only when " +
+      "chain_verdict=verified_chain: the approval is valid, the receipt verifies " +
+      "under a trusted receipt key, and its constitution_ref names exactly the " +
+      "approved author-signed revision. Any other chain_verdict (missing_linkage, " +
+      "unauthenticated_linkage, mismatched_linkage, approval_not_accepted) yields " +
+      "accepted=false, while approval_valid still reports the standalone approval.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -366,9 +392,37 @@ const TOOLS = [
           type: "string",
           description: "Path to approval JSON file",
         },
+        constitution_path: {
+          type: "string",
+          description: "Path to the current author-signed constitution (required for acceptance)",
+        },
+        author_public_key_path: {
+          type: "string",
+          description:
+            "Trusted Ed25519 public key of the constitution author, obtained independently " +
+            "of the document (required for acceptance)",
+        },
+        approver_public_key_paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Trusted, eligible approver Ed25519 public keys (required for acceptance)",
+        },
         public_key_path: {
           type: "string",
-          description: "Ed25519 public key for verifying approval signatures (optional)",
+          description: "Additional trusted approver Ed25519 public key (optional, legacy argument)",
+        },
+        receipt_json: {
+          type: "string",
+          description:
+            "Receipt to link to the approved revision (optional, max 1 MB). When present " +
+            "the check is scope=receipt_chain and accepted requires chain_verdict=verified_chain. " +
+            "Embedded constitution_approval blocks in the receipt are never used as approval evidence.",
+        },
+        receipt_public_key_path: {
+          type: "string",
+          description:
+            "Trusted receipt signer Ed25519 public key (optional). If omitted and operator " +
+            "signing is configured, the pinned operator signer's public key is used.",
         },
       },
       required: ["approval_path"],
@@ -426,10 +480,119 @@ function jsonResult(data: unknown): ToolResult {
 // ── Server configuration ────────────────────────────────────────────
 
 export interface SannaMCPConfig {
+  /**
+   * Default constitution path. When `signingKeyPath` is set this is the
+   * pinned constitution every operator-signed receipt is bound to.
+   */
   constitutionPath?: string;
   dbPath?: string;
+  /**
+   * Operator Ed25519 private key. When set, sanna_generate_receipt signs
+   * receipts only after the pinned constitution verifies against the pinned
+   * trusted author key (`publicKeyPath`). Both must be configured.
+   */
   signingKeyPath?: string;
+  /**
+   * Trusted constitution author public key. Required (pinned) whenever
+   * `signingKeyPath` is set.
+   */
   publicKeyPath?: string;
+}
+
+// ── Operator signing trust ──────────────────────────────────────────
+
+interface OperatorSigningTrust {
+  constitution: Constitution;
+  /** Pinned trusted author key the constitution verified under. */
+  authorKey: KeyObject;
+  privateKey: KeyObject;
+}
+
+type TrustResolution =
+  | { ok: true; trust: OperatorSigningTrust }
+  | { ok: false; error: string };
+
+function isBlankString(value: unknown): boolean {
+  return typeof value !== "string" || value.trim() === "";
+}
+
+/**
+ * A per-request trust path is acceptable in operator-signing mode only when
+ * absent or when it resolves to exactly the server-pinned path.
+ */
+function conflictsWithPinned(requestValue: unknown, pinnedPath: string): boolean {
+  if (requestValue === undefined) return false;
+  if (isBlankString(requestValue)) return true;
+  return resolvePath(requestValue as string) !== resolvePath(pinnedPath);
+}
+
+/**
+ * Resolve operator signing trust exclusively from server configuration.
+ * Fails closed on missing/blank pinned config, per-request conflicts, load
+ * failures, or a constitution that does not verify against the pinned
+ * trusted author key. Never reads caller-selected key material.
+ */
+function resolveOperatorSigningTrust(
+  args: Record<string, unknown>,
+  config: SannaMCPConfig,
+): TrustResolution {
+  const refuse = (reason: string): TrustResolution => ({
+    ok: false,
+    error: `Operator signing refused: ${reason}`,
+  });
+
+  if (isBlankString(config.signingKeyPath)) {
+    return refuse("configured operator signing key path is blank");
+  }
+  if (isBlankString(config.publicKeyPath)) {
+    return refuse("no trusted constitution author key is pinned in server configuration");
+  }
+  if (isBlankString(config.constitutionPath)) {
+    return refuse("no constitution is pinned in server configuration");
+  }
+
+  const signingKeyPath = config.signingKeyPath as string;
+  const pinnedPublicKeyPath = config.publicKeyPath as string;
+  const pinnedConstitutionPath = config.constitutionPath as string;
+
+  if (conflictsWithPinned(args.constitution_path, pinnedConstitutionPath)) {
+    return refuse("per-request constitution_path conflicts with the pinned constitution");
+  }
+  if (conflictsWithPinned(args.public_key_path, pinnedPublicKeyPath)) {
+    return refuse("per-request public_key_path conflicts with the pinned trusted author key");
+  }
+
+  let constitution: Constitution;
+  let authorKey: KeyObject;
+  try {
+    constitution = loadConstitution(pinnedConstitutionPath);
+  } catch (e) {
+    return refuse(`pinned constitution could not be loaded: ${(e as Error).message}`);
+  }
+  try {
+    authorKey = loadPublicKey(pinnedPublicKeyPath);
+  } catch (e) {
+    return refuse(`pinned trusted author key could not be loaded: ${(e as Error).message}`);
+  }
+
+  let verified = false;
+  try {
+    verified = verifyConstitutionSignature(constitution, authorKey);
+  } catch {
+    verified = false;
+  }
+  if (!verified || !constitution.policy_hash) {
+    return refuse("pinned constitution failed signature verification against the pinned trusted author key");
+  }
+
+  let privateKey: KeyObject;
+  try {
+    privateKey = loadPrivateKey(signingKeyPath);
+  } catch (e) {
+    return refuse(`pinned operator signing key could not be loaded: ${(e as Error).message}`);
+  }
+
+  return { ok: true, trust: { constitution, authorKey, privateKey } };
 }
 
 // ── Tool handlers ───────────────────────────────────────────────────
@@ -465,18 +628,18 @@ function handleGenerateReceipt(
   args: Record<string, unknown>,
   config: SannaMCPConfig,
 ): ToolResult {
+  // Signing keys are operator-pinned server configuration only. A caller-
+  // selected private key path is refused outright and never opened.
+  if (Object.prototype.hasOwnProperty.call(args, "signing_key_path")) {
+    return errorResult(
+      "signing_key_path is not accepted per request; receipt signing uses only " +
+        "the operator signing key pinned in server configuration",
+    );
+  }
+
   const query = String(args.query ?? "");
   const context = String(args.context ?? "");
   const response = String(args.response ?? "");
-  const constitutionPath = String(
-    args.constitution_path ?? config.constitutionPath ?? "",
-  );
-  const signingKeyPath = String(
-    args.signing_key_path ?? config.signingKeyPath ?? "",
-  );
-  const publicKeyPath = String(
-    args.public_key_path ?? config.publicKeyPath ?? "",
-  );
   const agentModel = args.agent_model !== undefined
     ? (args.agent_model === null ? null : String(args.agent_model))
     : undefined;
@@ -494,19 +657,44 @@ function handleGenerateReceipt(
   checkInputSize(context, "context");
   checkInputSize(response, "response");
 
-  // Load constitution if provided
   let constitution: Constitution | undefined;
-  if (constitutionPath) {
-    constitution = loadConstitution(constitutionPath);
+  let operatorSigningKey: KeyObject | undefined;
+  // Author key the constitution was verified under, if any. Recorded in
+  // constitution_ref (signature_verified) so receipts carry an exact,
+  // receipt-authenticated reference to the author-signed revision.
+  let verifiedAuthorKey: KeyObject | undefined;
 
-    // Verify constitution signature if public key provided
-    if (publicKeyPath) {
-      const pubKey = loadPublicKey(publicKeyPath);
-      const sigValid = verifyConstitutionSignature(constitution, pubKey);
-      if (!sigValid) {
-        return errorResult(
-          `Constitution signature verification failed: ${constitutionPath}`,
-        );
+  if (config.signingKeyPath !== undefined) {
+    // Operator-signed path: signer, trusted author key and constitution all
+    // come from pinned server configuration, and the constitution must verify
+    // before anything is signed.
+    const resolution = resolveOperatorSigningTrust(args, config);
+    if (!resolution.ok) return errorResult(resolution.error);
+    constitution = resolution.trust.constitution;
+    verifiedAuthorKey = resolution.trust.authorKey;
+    operatorSigningKey = resolution.trust.privateKey;
+  } else {
+    // Unsigned inspection path: caller-supplied material is permitted, but
+    // the resulting receipt is never signed.
+    const constitutionPath = String(
+      args.constitution_path ?? config.constitutionPath ?? "",
+    );
+    const publicKeyPath = String(
+      args.public_key_path ?? config.publicKeyPath ?? "",
+    );
+    if (constitutionPath) {
+      constitution = loadConstitution(constitutionPath);
+
+      // Verify constitution signature if public key provided
+      if (publicKeyPath) {
+        const pubKey = loadPublicKey(publicKeyPath);
+        const sigValid = verifyConstitutionSignature(constitution, pubKey);
+        if (!sigValid) {
+          return errorResult(
+            `Constitution signature verification failed: ${constitutionPath}`,
+          );
+        }
+        verifiedAuthorKey = pubKey;
       }
     }
   }
@@ -525,12 +713,11 @@ function handleGenerateReceipt(
     checks.push(...invariantResults);
   }
 
-  // Build constitution reference
+  // Build constitution reference: document_id/policy_hash plus the spec §2.6
+  // author-signature reference. Covered by the fingerprint and, on the
+  // operator path, by the receipt signature.
   const constitutionRef = constitution
-    ? {
-        document_id: `${constitution.identity.agent_name}/${constitution.schema_version}`,
-        policy_hash: constitution.policy_hash ?? "",
-      }
+    ? buildReceiptConstitutionRef(constitution, verifiedAuthorKey)
     : undefined;
 
   // Generate receipt
@@ -548,12 +735,11 @@ function handleGenerateReceipt(
     ...(agentModelVersion !== undefined && { agent_model_version: agentModelVersion }),
   });
 
-  // Sign receipt if key is available
-  if (signingKeyPath) {
-    const privateKey = loadPrivateKey(signingKeyPath);
+  // Sign only on the verified operator-signed path.
+  if (operatorSigningKey) {
     signReceipt(
       receipt as unknown as Record<string, unknown>,
-      privateKey,
+      operatorSigningKey,
       "sanna-mcp-server",
     );
   }
@@ -566,9 +752,15 @@ function handleVerifyReceipt(
   config: SannaMCPConfig,
 ): ToolResult {
   const receiptJson = String(args.receipt_json ?? "");
-  const publicKeyPath = String(
-    args.public_key_path ?? config.publicKeyPath ?? "",
-  );
+  const callerSuppliedKey = args.public_key_path !== undefined && args.public_key_path !== null;
+  // Explicit per-call key: inspection against that key. Otherwise, in
+  // operator-signing mode the default is the pinned operator signer's public
+  // key (config.publicKeyPath is the constitution author key, a different
+  // role); in unsigned mode the legacy config.publicKeyPath default applies.
+  const operatorDefault = !callerSuppliedKey && config.signingKeyPath !== undefined;
+  const publicKeyPath = operatorDefault
+    ? ""
+    : String(args.public_key_path ?? config.publicKeyPath ?? "");
 
   if (!receiptJson) return errorResult("receipt_json is required");
   checkInputSize(receiptJson, "receipt_json");
@@ -580,11 +772,28 @@ function handleVerifyReceipt(
     return errorResult("Invalid JSON in receipt_json");
   }
 
-  const publicKey = publicKeyPath ? loadPublicKey(publicKeyPath) : undefined;
+  let publicKey: KeyObject | undefined;
+  if (operatorDefault) {
+    if (isBlankString(config.signingKeyPath)) {
+      return errorResult(
+        "Receipt verification refused: configured operator signing key path is blank",
+      );
+    }
+    try {
+      publicKey = createPublicKey(loadPrivateKey(config.signingKeyPath as string));
+    } catch (e) {
+      return errorResult(
+        `Receipt verification refused: pinned operator signing key could not be loaded: ${(e as Error).message}`,
+      );
+    }
+  } else {
+    publicKey = publicKeyPath ? loadPublicKey(publicKeyPath) : undefined;
+  }
   const verification = verifyReceipt(receipt, publicKey);
 
-  // Also recompute fingerprints for reporting
-  const { receipt_fingerprint } = computeFingerprints(receipt);
+  // Also recompute fingerprints for reporting, under the canonical profile
+  // the verifier's evidence was evaluated with.
+  const { receipt_fingerprint } = computeFingerprints(receipt, verification.canonical_profile);
 
   return jsonResult({
     valid: verification.valid,
@@ -793,56 +1002,204 @@ function handleListChecks(): ToolResult {
   });
 }
 
+/**
+ * Trusted receipt signer key for linkage: an explicit per-call key, else the
+ * pinned operator signer's public key in operator-signing mode, else none
+ * (the receipt's reference then stays unauthenticated).
+ */
+function resolveReceiptKey(
+  args: Record<string, unknown>,
+  config: SannaMCPConfig,
+  errors: string[],
+): KeyObject | undefined {
+  if (args.receipt_public_key_path !== undefined && args.receipt_public_key_path !== null) {
+    if (isBlankString(args.receipt_public_key_path)) {
+      errors.push("receipt_public_key_path is blank");
+      return undefined;
+    }
+    try {
+      return loadPublicKey(String(args.receipt_public_key_path));
+    } catch (e) {
+      errors.push(`Trusted receipt key could not be loaded: ${(e as Error).message}`);
+      return undefined;
+    }
+  }
+  if (config.signingKeyPath !== undefined) {
+    if (isBlankString(config.signingKeyPath)) {
+      errors.push("Configured operator signing key path is blank; receipt cannot be authenticated");
+      return undefined;
+    }
+    try {
+      return createPublicKey(loadPrivateKey(config.signingKeyPath as string));
+    } catch (e) {
+      errors.push(`Pinned operator signing key could not be loaded: ${(e as Error).message}`);
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 function handleCheckConstitutionApproval(
   args: Record<string, unknown>,
+  config: SannaMCPConfig,
 ): ToolResult {
   const approvalPath = String(args.approval_path ?? "");
-  const publicKeyPath = args.public_key_path ? String(args.public_key_path) : undefined;
-
   if (!approvalPath) return errorResult("approval_path is required");
 
-  let request: ApprovalRequest;
+  let receipt: Record<string, unknown> | undefined;
+  if (args.receipt_json !== undefined && args.receipt_json !== null) {
+    const receiptJson = String(args.receipt_json);
+    checkInputSize(receiptJson, "receipt_json");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(receiptJson);
+    } catch {
+      return errorResult("Invalid JSON in receipt_json");
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return errorResult("receipt_json must be a JSON object");
+    }
+    receipt = parsed as Record<string, unknown>;
+  }
+
+  const constitutionPath = args.constitution_path ? String(args.constitution_path) : undefined;
+  const authorKeyPath = args.author_public_key_path ? String(args.author_public_key_path) : undefined;
+  const rawApproverPaths = args.approver_public_key_paths;
+  const approverKeyPaths: string[] = (
+    Array.isArray(rawApproverPaths)
+      ? rawApproverPaths.map(String)
+      : rawApproverPaths ? [String(rawApproverPaths)] : []
+  ).filter((p) => p !== "");
+  if (args.public_key_path) approverKeyPaths.push(String(args.public_key_path));
+
+  let raw: unknown;
   try {
-    request = JSON.parse(readFileSync(approvalPath, "utf-8")) as ApprovalRequest;
+    raw = JSON.parse(readFileSync(approvalPath, "utf-8"));
   } catch (e) {
     return errorResult(`Failed to read approval file: ${(e as Error).message}`);
   }
 
+  // Everything in diagnostics is read from the file and is unauthenticated.
+  const diagnostics = inspectApprovalSidecar(raw);
   const result: Record<string, unknown> = {
-    id: request.id,
-    status: request.status,
-    constitution_hash: request.constitution_hash,
-    requester: request.requester,
-    requested_at: request.requested_at,
-    expires_at: request.expires_at,
-    required_approvals: request.required_approvals,
-    current_approvals: request.approvals.length,
-    expired: isApprovalExpired(request),
+    // Top-level decision for the requested scope: in approval_only it is the
+    // standalone approval decision; in receipt_chain it is true only when
+    // chain_verdict is verified_chain.
+    accepted: false,
+    // Standalone approval decision, reported independently of any receipt.
+    approval_valid: false,
+    // State of the approval sidecar itself (not of the receipt chain).
+    status: "unverified",
+    // approval_only: no receipt evaluated; otherwise the receipt→approval chain.
+    scope: receipt ? "receipt_chain" : "approval_only",
+    chain_verdict: "approval_not_accepted",
+    receipt_linkage: null,
+    diagnostics,
+    errors: [] as string[],
+    warnings: [] as string[],
   };
+  const errors = result.errors as string[];
 
-  if (publicKeyPath && request.approvals.length > 0) {
-    try {
-      const pubKey = loadPublicKey(publicKeyPath);
-      const keyId = getKeyId(pubKey);
-      const keyMap = new Map<string, KeyObject>();
-      keyMap.set(keyId, pubKey);
-      const verification = verifyApproval(request, keyMap);
-      result.signature_verification = {
-        valid: verification.valid,
-        verified_count: verification.verified_count,
-        required_count: verification.required_count,
-        details: verification.details,
-      };
-    } catch (e) {
-      result.signature_verification = {
-        valid: false,
-        error: (e as Error).message,
-      };
-    }
+  if (receipt && classifyEmbeddedApprovalClaim(receipt) === "envelope") {
+    (result.warnings as string[]).push(
+      "Receipt embeds an approval envelope in constitution_ref.constitution_approval; the pinned " +
+        "receipt schema does not support that form and the field is excluded from the fingerprint, " +
+        "so it was ignored. Only the approval_path sidecar is evaluated.",
+    );
+  }
+
+  if (diagnostics.format === "legacy") {
+    result.status = "legacy";
+    errors.push(
+      "Legacy approval record is diagnostic only: it is not bound to an author-signed " +
+        "revision and cannot establish acceptance",
+    );
+    return jsonResult(result);
+  }
+  if (!isConstitutionApprovalEnvelope(raw)) {
+    result.status = "invalid";
+    errors.push("Approval file is not a revision-bound approval envelope");
+    return jsonResult(result);
+  }
+  if (!constitutionPath || !authorKeyPath || approverKeyPaths.length === 0) {
+    errors.push(
+      "Acceptance requires constitution_path, author_public_key_path and at least one " +
+        "trusted approver key; the sidecar's own status is not trusted",
+    );
+    return jsonResult(result);
+  }
+
+  let constitution: Constitution;
+  let authorKey: KeyObject;
+  let approvalValid: boolean;
+  try {
+    constitution = loadConstitution(constitutionPath);
+    authorKey = loadPublicKey(authorKeyPath);
+    const approverKeys = approverKeyPaths.map((p) => loadPublicKey(p));
+    const verification = verifyConstitutionApproval(raw, constitution, authorKey, approverKeys);
+    approvalValid = verification.accepted;
+    result.approval_valid = approvalValid;
+    result.status = verification.state;
+    result.verification = verification;
+    errors.push(...verification.errors);
+    (result.warnings as string[]).push(...verification.warnings);
+  } catch (e) {
+    result.status = "invalid";
+    errors.push(`Approval verification error: ${(e as Error).message}`);
+    return jsonResult(result);
+  }
+
+  if (!receipt) {
+    // Legacy approval-only behavior: accepted is the standalone approval decision.
+    result.chain_verdict = approvalChainVerdict(approvalValid, null);
+    result.accepted = approvalValid;
+    return jsonResult(result);
+  }
+
+  // receipt_chain scope. Linkage is evaluated independently of the approval
+  // (receipt under the trusted receipt key, current revision under the
+  // trusted author key) and reported even when the approval fails, but
+  // accepted is true only for a fully verified chain.
+  let linkage: ReceiptRevisionLinkage;
+  try {
+    const receiptKey = resolveReceiptKey(args, config, errors);
+    linkage = verifyReceiptRevisionLinkage(receipt, constitution, authorKey, receiptKey);
+  } catch (e) {
+    errors.push(
+      `Receipt linkage verification error: ${(e as Error).message}; ` +
+        `approval_valid=${approvalValid} reflects the standalone approval only`,
+    );
+    return jsonResult(result);
+  }
+  result.receipt_linkage = linkage;
+  (result.warnings as string[]).push(...linkage.warnings);
+  const chainVerdict = approvalChainVerdict(approvalValid, linkage);
+  result.chain_verdict = chainVerdict;
+  result.accepted = chainVerdict === "verified_chain";
+
+  const failure = CHAIN_FAILURE_TEXT[chainVerdict];
+  if (approvalValid && failure) {
+    const detail = linkage.errors.length > 0 ? ` (${linkage.errors.join("; ")})` : "";
+    errors.push(
+      `Receipt chain not established [${chainVerdict}]: ${failure}${detail}. The approval ` +
+        "itself verified for the current revision (approval_valid=true); only the " +
+        "receipt → revision linkage failed.",
+    );
   }
 
   return jsonResult(result);
 }
+
+const CHAIN_FAILURE_TEXT: Partial<Record<ApprovalChainVerdict, string>> = {
+  missing_linkage:
+    "the receipt does not reference an exact author-signed revision (it records only " +
+    "document_id/policy_hash, e.g. a historical receipt), so it cannot be linked to the approval",
+  unauthenticated_linkage:
+    "the receipt's constitution reference is not authenticated by a trusted receipt key " +
+    "(receipt_public_key_path or the pinned operator signer), so exact revision linkage cannot be claimed",
+  mismatched_linkage:
+    "the receipt is bound to a different constitution revision than the approved current revision",
+};
 
 function handleVerifyIdentityClaims(
   args: Record<string, unknown>,
@@ -908,7 +1265,7 @@ const HANDLER_MAP: Record<
   sanna_get_constitution: handleGetConstitution,
   sanna_verify_constitution: handleVerifyConstitution,
   sanna_list_checks: () => handleListChecks(),
-  sanna_check_constitution_approval: (args) => handleCheckConstitutionApproval(args),
+  sanna_check_constitution_approval: handleCheckConstitutionApproval,
   sanna_verify_identity_claims: (args) => handleVerifyIdentityClaims(args),
 };
 

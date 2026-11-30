@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 
 import { canonicalize } from "./hashing.js";
-import { sign, verify, getKeyId } from "./crypto.js";
+import { sign, verify, getKeyId, assertEd25519Key, isEd25519Key } from "./crypto.js";
 import type {
   IdentityClaim,
   IdentityClaimType,
@@ -55,6 +55,7 @@ export function createIdentityClaim(
   signingKey: KeyObject,
   options: CreateClaimOptions = {},
 ): IdentityClaim {
+  assertEd25519Key(signingKey, "private", "Identity claim signing key");
   const expiresInHours = options.expires_in_hours ?? 8760; // 1 year
   const now = new Date();
   const expiresAt = new Date(now.getTime() + expiresInHours * 3600_000);
@@ -90,9 +91,9 @@ export function verifyIdentityClaim(
 ): ClaimVerificationResult {
   const expired = new Date(claim.expires_at).getTime() < Date.now();
 
+  // Only an Ed25519 key can verify a claim; any other key is a mismatch.
   // Verify key_id matches
-  const expectedKeyId = getKeyId(publicKey);
-  if (claim.signer_key_id !== expectedKeyId) {
+  if (!isEd25519Key(publicKey) || claim.signer_key_id !== getKeyId(publicKey)) {
     return {
       valid: false,
       expired,

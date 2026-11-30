@@ -2,6 +2,8 @@ import { Command } from "commander";
 import {
   loadConstitution,
   verifyConstitutionSignature,
+  inspectConstitutionPolicyHash,
+  listV1UnboundControls,
   computeFileContentHash,
   loadPublicKey,
 } from "@sanna-ai/core";
@@ -30,7 +32,14 @@ export async function runVerifyConstitution(
   console.log(`Content hash: ${contentHash.slice(0, 16)}...`);
 
   // Verify Ed25519 signature
-  const publicKey = loadPublicKey(options.publicKey);
+  let publicKey;
+  try {
+    publicKey = loadPublicKey(options.publicKey);
+  } catch (e) {
+    console.error(`Error: Failed to load --public-key: ${(e as Error).message}`);
+    process.exitCode = 1;
+    return;
+  }
   const sig = constitution.provenance.signature;
   if (!sig || !sig.value) {
     console.error("FAILED: Constitution has no Ed25519 signature.");
@@ -39,13 +48,39 @@ export async function runVerifyConstitution(
   }
 
   const valid = verifyConstitutionSignature(constitution, publicKey);
+  const v1Unbound = sig.scheme === "constitution_sig_v1" ? listV1UnboundControls(constitution) : [];
+  if (!valid && v1Unbound.length > 0) {
+    console.error(
+      `Signature: FAILED — constitution_sig_v1 does not cover authored ${v1Unbound.join(", ")}; ` +
+        `these rules are unsigned. Re-sign with signing version 2.`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  const hashInfo = inspectConstitutionPolicyHash(constitution, publicKey);
+  if (!valid && hashInfo.signature_verified) {
+    console.error(
+      `Hash:      FAILED — policy_hash ${constitution.policy_hash.slice(0, 16)}... does not match the ` +
+        `constitution content (expected ${hashInfo.core_policy_hash.slice(0, 16)}...).`,
+    );
+    process.exitCode = 1;
+    return;
+  }
   if (!valid) {
     console.error("Signature: FAILED — signature does not match public key.");
     process.exitCode = 1;
     return;
   }
 
-  console.log(`Hash:      VALID (${constitution.policy_hash.slice(0, 16)}...)`);
+  if (hashInfo.status === "legacy_ts_signable") {
+    console.log(
+      `Hash:      LEGACY (${constitution.policy_hash.slice(0, 16)}...) — historical TypeScript ` +
+        `signable-form hash; not the cross-SDK protocol policy hash ` +
+        `(${hashInfo.core_policy_hash.slice(0, 16)}...). Re-sign to migrate.`,
+    );
+  } else {
+    console.log(`Hash:      VALID (${constitution.policy_hash.slice(0, 16)}...)`);
+  }
   console.log(`Signature: VALID (key_id=${sig.key_id}, scheme=${sig.scheme})`);
   console.log(`Agent:     ${constitution.identity.agent_name}`);
   console.log(`Status:    VERIFIED`);

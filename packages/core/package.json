@@ -1,6 +1,6 @@
 {
   "name": "@sanna-ai/core",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "description": "Core library for the Sanna protocol",
   "license": "AGPL-3.0-only",
   "author": "Sanna Contributors",
@@ -45,12 +45,12 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "adm-zip": "^0.5.17",
+    "adm-zip": "^0.6.1",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
     "better-sqlite3": "^12.10.0",
     "canonicalize": "^3.0.0",
-    "js-yaml": "^4.1.0",
+    "js-yaml": "^4.3.2",
     "safe-regex2": "^5.1.1"
   },
   "devDependencies": {

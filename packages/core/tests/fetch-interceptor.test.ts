@@ -1238,6 +1238,8 @@ describe(
       expect(ext).toBeDefined();
       expect(ext.attempted_endpoint).toBe("<redacted>");
       expect(ext.suppression_basis).toBe("session_manifest");
+      // Spec 2.22.5: no cleartext duplicate of the protected name in inputs.query.
+      expect((anomaly as any).inputs.query).toBe("api endpoint=<redacted>");
     });
 
     it("hashes_only mode: attempted_endpoint matches 64-hex", async () => {
@@ -1260,6 +1262,7 @@ describe(
       expect(ext).toBeDefined();
       expect(ext.attempted_endpoint).toMatch(/^[0-9a-f]{64}$/);
       expect(ext.suppression_basis).toBe("session_manifest");
+      expect((anomaly as any).inputs.query).toBe(`api endpoint=${ext.attempted_endpoint}`);
     });
 
     it("full mode: attempted_endpoint emits raw (regression guard)", async () => {
@@ -1282,6 +1285,7 @@ describe(
       expect(ext).toBeDefined();
       expect(ext.attempted_endpoint).toBe("https://api.example.com/admin/*");
       expect(ext.suppression_basis).toBe("session_manifest");
+      expect((anomaly as any).inputs.query).toBe("api endpoint=https://api.example.com/admin/*");
     });
   },
 );

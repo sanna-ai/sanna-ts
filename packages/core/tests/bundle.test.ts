@@ -15,8 +15,13 @@ import {
   signReceipt,
   createBundle,
   verifyBundle,
+  getKeyId,
+  loadPublicKey,
+  buildReceiptConstitutionRef,
 } from "../src/index.js";
+import type { KeyObject } from "../src/index.js";
 import type { Constitution, CheckResult } from "../src/types.js";
+import { PYTHON_APPROVED_PATH, PYTHON_APPROVED_YAML, AUTHOR_PUB_PATH, APPROVER_PUB_PATH } from "./fixtures/identity-approval.js";
 
 function makeConstitution(): Constitution {
   return {
@@ -384,5 +389,179 @@ describe("Bundle", () => {
       expect(withAnchor.valid).toBe(false);
       expect(withAnchor.trust_anchored).toBe(true);
     });
+  });
+});
+
+describe("Bundle revision linkage and embedded approval evidence", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "sanna-bundle-evidence-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function signedReceiptFor(constitutionRef: Record<string, unknown>, key: KeyObject): Record<string, unknown> {
+    const receipt = generateReceipt({
+      correlation_id: "bundle-evidence-001",
+      inputs: { query: "When does the rose garden tour start?" },
+      outputs: { response: "At 10:00." },
+      checks: [{ check_id: "C1", name: "Test Check", passed: true, severity: "info", evidence: null }],
+      constitution_ref: constitutionRef,
+    });
+    signReceipt(receipt as unknown as Record<string, unknown>, key, "receipt-signer@example.test");
+    return receipt as unknown as Record<string, unknown>;
+  }
+
+  function writeBundle(receipt: Record<string, unknown>, constitutionYaml: string, keys: KeyObject[]): string {
+    const zip = new AdmZip();
+    zip.addFile("receipt.json", Buffer.from(JSON.stringify(receipt, null, 2), "utf-8"));
+    zip.addFile("constitution.yaml", Buffer.from(constitutionYaml, "utf-8"));
+    for (const key of keys) {
+      zip.addFile(`public_keys/${getKeyId(key)}.pub`, Buffer.from(exportPublicKeyPem(key), "utf-8"));
+    }
+    zip.addFile("metadata.json", Buffer.from("{}", "utf-8"));
+    const path = join(dir, "evidence.bundle.zip");
+    zip.writeZip(path);
+    return path;
+  }
+
+  /** A TS-signed constitution saved and reloaded (stable on-disk policy_hash). */
+  function savedConstitution(keypair: ReturnType<typeof generateKeypair>, version: number) {
+    const path = join(dir, `constitution-v${version}.yaml`);
+    saveConstitution(signConstitution(makeConstitution(), keypair.privateKey, "author@example.test", version), path);
+    return { constitution: loadConstitution(path), yamlText: readFileSync(path, "utf-8") };
+  }
+
+  it("accepts the genuine Python exact-revision approval with three distinct keys", () => {
+    const authorPub = loadPublicKey(AUTHOR_PUB_PATH);
+    const approverPub = loadPublicKey(APPROVER_PUB_PATH);
+    const receiptKeys = generateKeypair("receipt");
+    const constitution = loadConstitution(PYTHON_APPROVED_PATH);
+    const receipt = signedReceiptFor(buildReceiptConstitutionRef(constitution, authorPub), receiptKeys.privateKey);
+    const bundlePath = writeBundle(receipt, PYTHON_APPROVED_YAML, [authorPub, approverPub, receiptKeys.publicKey]);
+
+    const authorKeyId = getKeyId(authorPub);
+    const approverKeyId = getKeyId(approverPub);
+    const receiptKeyId = getKeyId(receiptKeys.publicKey);
+    const result = verifyBundle(bundlePath, true, new Set([authorKeyId, approverKeyId, receiptKeyId]));
+
+    expect(result.errors).toEqual([]);
+    expect(result.valid).toBe(true);
+    expect(result.trust_anchored).toBe(true);
+    expect(result.checks).toHaveLength(8);
+    expect(result.checks.every((c) => c.passed)).toBe(true);
+    expect(result.revision_linkage).toEqual({
+      classification: "revision_verified",
+      exact_revision_reference: true,
+      author_signature_verified: true,
+      receipt_signature_verified: true,
+      author_key_id: authorKeyId,
+      runtime_signature_verification: "verified",
+      author_signature_matches: true,
+      author_signature_scheme: "constitution_sig_v2",
+    });
+    expect(result.approval_evidence).toEqual({
+      status: "approved",
+      scope: "exact_revision",
+      approver_authentication: "verified",
+      approver_key_id: approverKeyId,
+      shared_key_roles: [],
+      approver_key_distinct: true,
+      approval_trust_anchored: true,
+      approver_id: "qa-approver@example.test",
+      record_count: 1,
+      receipt_record_agrees: null,
+    });
+    expect(result.checks.find((c) => c.name === "Trust anchor")?.detail).toContain("approver key_id");
+  });
+
+  it("reports a missing approver public key as unavailable and fails strict verification", () => {
+    const authorPub = loadPublicKey(AUTHOR_PUB_PATH);
+    const receiptKeys = generateKeypair("receipt");
+    const constitution = loadConstitution(PYTHON_APPROVED_PATH);
+    const receipt = signedReceiptFor(buildReceiptConstitutionRef(constitution, authorPub), receiptKeys.privateKey);
+    // Same legitimately signed archive, minus only the optional approver key.
+    const bundlePath = writeBundle(receipt, PYTHON_APPROVED_YAML, [authorPub, receiptKeys.publicKey]);
+    const result = verifyBundle(
+      bundlePath,
+      true,
+      new Set([getKeyId(authorPub), getKeyId(loadPublicKey(APPROVER_PUB_PATH)), getKeyId(receiptKeys.publicKey)]),
+    );
+
+    expect(result.valid).toBe(false);
+    expect(result.revision_linkage?.classification).toBe("revision_verified");
+    expect(result.approval_evidence).toMatchObject({
+      status: "approved",
+      scope: "exact_revision",
+      approver_authentication: "unavailable",
+      approver_key_id: null,
+      approval_trust_anchored: false,
+    });
+    const step = result.checks.find((c) => c.name === "Approval verification");
+    expect(step?.passed).toBe(false);
+    expect(step?.detail).toContain("missing approver public key");
+    expect(result.checks.filter((c) => !c.passed).map((c) => c.name)).toEqual(["Approval verification"]);
+  });
+
+  it("labels a matching historical constitution_sig_v1 reference policy_hash_only and keeps it valid", () => {
+    const keypair = generateKeypair("v1-author");
+    const { constitution, yamlText } = savedConstitution(keypair, 1);
+    const receipt = signedReceiptFor(buildReceiptConstitutionRef(constitution, keypair.publicKey), keypair.privateKey);
+    const result = verifyBundle(writeBundle(receipt, yamlText, [keypair.publicKey]), true);
+
+    expect(result.errors).toEqual([]);
+    expect(result.valid).toBe(true);
+    expect(result.revision_linkage).toMatchObject({
+      classification: "policy_hash_only",
+      exact_revision_reference: false,
+      author_signature_verified: true,
+      receipt_signature_verified: true,
+      author_signature_matches: true,
+      author_signature_scheme: "constitution_sig_v1",
+      runtime_signature_verification: "verified",
+    });
+    expect(result.approval_evidence).toMatchObject({ status: null, scope: null, approver_authentication: "not_evaluated" });
+  });
+
+  it("labels a historical receipt without an author signature policy_hash_only / not_declared", () => {
+    const keypair = generateKeypair("historic");
+    const { constitution, yamlText } = savedConstitution(keypair, 2);
+    const receipt = signedReceiptFor(
+      { document_id: `${constitution.identity.agent_name}/1.0`, policy_hash: constitution.policy_hash },
+      keypair.privateKey,
+    );
+    const result = verifyBundle(writeBundle(receipt, yamlText, [keypair.publicKey]), true);
+
+    expect(result.valid).toBe(true);
+    expect(result.revision_linkage).toMatchObject({
+      classification: "policy_hash_only",
+      exact_revision_reference: false,
+      author_signature_matches: null,
+      runtime_signature_verification: "not_declared",
+    });
+  });
+
+  it("classifies an exact v2 reference with a runtime claim of null or false as unchecked and keeps it valid", () => {
+    const keypair = generateKeypair("unchecked-runtime");
+    const { constitution, yamlText } = savedConstitution(keypair, 2);
+    for (const recorded of [null, false]) {
+      const ref = buildReceiptConstitutionRef(constitution);
+      expect(ref.signature_verified).toBeNull();
+      ref.signature_verified = recorded;
+      const receipt = signedReceiptFor(ref, keypair.privateKey);
+      const result = verifyBundle(writeBundle(receipt, yamlText, [keypair.publicKey]), true);
+
+      expect(result.errors, String(recorded)).toEqual([]);
+      expect(result.valid, String(recorded)).toBe(true);
+      expect(result.revision_linkage, String(recorded)).toMatchObject({
+        classification: "unchecked",
+        exact_revision_reference: true,
+        author_signature_matches: true,
+        author_signature_verified: true,
+        receipt_signature_verified: true,
+        runtime_signature_verification: "unchecked",
+      });
+    }
   });
 });

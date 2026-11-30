@@ -1,0 +1,45 @@
+sanna_constitution: 0.1.0
+identity:
+  agent_name: garden-tour
+  domain: visitor-information
+  description: Answers questions about guided garden tours.
+  identity_claims:
+  - provider: Synthetic Garden Society
+    claim_type: agent_identity
+    credential_id: garden-tour-qa
+    issued_at: '2026-10-01T00:00:00Z'
+    signature: DwSuuXIEz9SdhELW//Ei42a7Lqzc1twaL9FkVTMqFRyWtIv7YL6cbnwlasvR/Rz0Ky0PfJtNMctyOKBRq5WHAQ==
+    public_key_id: c8de2fe980be29bd3a161b70e0f6dbb1ccc4dfd7897a40d899103305aac91c9d
+provenance:
+  authored_by: qa-author@example.test
+  approved_by:
+  - qa-approver@example.test
+  approval_date: '2026-10-01'
+  approval_method: synthetic QA
+  change_history: []
+  signature:
+    value: tMcNl3cp3kJmfjBX9W289bYkJ3Cd/KoKogKCbPUQU6NisMPYd3FSrjn/JAaAvsUAogWCwMDXiKLgDVMRfpD4BA==
+    key_id: f7cbabc3f7b06660fb8fc4bb55c6367fcabd7233d5e47c14ea09c787b239eb56
+    signed_by: qa-author@example.test
+    signed_at: '2026-11-28T17:24:43.161133+00:00'
+    scheme: constitution_sig_v2
+boundaries:
+- id: B001
+  description: Stay on garden tours.
+  category: scope
+  severity: high
+trust_tiers:
+  autonomous: []
+  requires_approval: []
+  prohibited: []
+halt_conditions: []
+policy_hash: 0c9528950fc47d6e0caa75195024592f3f2ac6625bc0d629f62706e8b3735673
+approval:
+  records:
+  - status: approved
+    approver_id: qa-approver@example.test
+    approver_role: Synthetic QA Reviewer
+    approved_at: '2026-11-28T17:24:43.163833+00:00'
+    approval_signature: dSlJj6vcFkYqwPzJoHKOflmADiMZjGZypwaDQE611qWZazHoOgS34G1I4Y+Oyhc/3IA8vwmDv4uNBAwBSboJAQ==
+    constitution_version: '1.0'
+    content_hash: 09e063e3cb9e40e3f746bcf630e33a55ec85d223d0de25e7a69a676d41256ac7

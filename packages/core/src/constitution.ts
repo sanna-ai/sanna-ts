@@ -11,7 +11,7 @@ import yaml from "js-yaml";
 import type { KeyObject } from "node:crypto";
 
 import { canonicalize, hashContent, hashObj } from "./hashing.js";
-import { sign, verify, getKeyId, sanitizeForSigning } from "./crypto.js";
+import { sign, verify, getKeyId, sanitizeForSigning, assertEd25519Key, isEd25519Key } from "./crypto.js";
 import type {
   Constitution,
   Boundary,
@@ -58,6 +58,24 @@ function isDangerousKey(key: string): boolean {
   return DANGEROUS_KEYS.has(key) || key.startsWith("__");
 }
 
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * True when `v` is made only of JSON values (string, number, boolean, null,
+ * arrays, plain objects). Anything else (e.g. a Date from an unquoted YAML
+ * timestamp) would canonicalize to `{}` and so escape the signature.
+ */
+function isJsonPlain(v: unknown): boolean {
+  if (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") return true;
+  if (Array.isArray(v)) return v.every(isJsonPlain);
+  if (isPlainRecord(v)) return Object.values(v).every(isJsonPlain);
+  return false;
+}
+
 // ── Validation ───────────────────────────────────────────────────────
 
 export function validateConstitutionData(data: Record<string, unknown>): string[] {
@@ -75,6 +93,30 @@ export function validateConstitutionData(data: Record<string, unknown>): string[
   } else {
     if (!identity.agent_name) errors.push("identity.agent_name is required");
     if (!identity.domain) errors.push("identity.domain is required");
+    // identity_claims (optional): kept verbatim and bound by the v2 signature,
+    // so each claim must be a plain JSON object the canonical form can bind.
+    const claims = identity.identity_claims;
+    if (claims !== undefined && claims !== null) {
+      if (!Array.isArray(claims)) {
+        errors.push("identity.identity_claims must be a list");
+      } else {
+        for (let i = 0; i < claims.length; i++) {
+          if (!isPlainRecord(claims[i])) {
+            errors.push(`identity.identity_claims[${i}] must be an object`);
+          } else if (!isJsonPlain(claims[i])) {
+            errors.push(
+              `identity.identity_claims[${i}] contains a non-JSON value (quote YAML timestamps as strings)`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Embedded approval chain (optional): kept verbatim, never author-signed.
+  const approval = data.approval;
+  if (approval !== undefined && approval !== null && !isPlainRecord(approval)) {
+    errors.push("approval must be an object");
   }
 
   // Provenance
@@ -396,6 +438,13 @@ export function parseConstitution(data: Record<string, unknown>): Constitution {
     description: String(identityData.description ?? ""),
     extensions,
   };
+  // Retained exactly as authored (validated above); only set when present so
+  // claim-free constitutions keep their historical parsed shape.
+  if ("identity_claims" in identityData) {
+    identity.identity_claims = structuredClone(
+      identityData.identity_claims as Record<string, unknown>[] | null,
+    );
+  }
 
   // Provenance
   const provData = data.provenance as Record<string, unknown>;
@@ -607,7 +656,13 @@ export function parseConstitution(data: Record<string, unknown>): Constitution {
     for (const [name, checkData] of Object.entries(checksRaw)) {
       if (checkData && typeof checkData === "object") {
         const enabled = Boolean(checkData.enabled ?? true);
-        if ("score_threshold" in checkData || "enabled_for" in checkData) {
+        // Sparse GLC-005 (numbered or alias name) authoring only timeout_ms and/or
+        // judge_override is also LLM coherence. Detection requires a non-null
+        // authored option so configs without one keep their historical shape.
+        const sparseLlmCoherence =
+          (_UNNUMBERED_TO_NUMBERED[name] ?? name) === "glc_005_llm_coherence" &&
+          (checkData.timeout_ms != null || checkData.judge_override != null);
+        if ("score_threshold" in checkData || "enabled_for" in checkData || sparseLlmCoherence) {
           const c: GLCLLMCoherenceConfig = {
             enabled,
             enabled_for: (checkData.enabled_for as string[]) ?? ["must_escalate"],
@@ -656,7 +711,7 @@ export function parseConstitution(data: Record<string, unknown>): Constitution {
     };
   }
 
-  return {
+  const constitution: Constitution = {
     schema_version: schemaVersion,
     identity,
     provenance,
@@ -673,6 +728,11 @@ export function parseConstitution(data: Record<string, unknown>): Constitution {
     version,
     reasoning,
   };
+  // Embedded approval chain, verbatim (validated above). Only set when present.
+  if ("approval" in data) {
+    constitution.approval = structuredClone(data.approval as Record<string, unknown> | null);
+  }
+  return constitution;
 }
 
 // ── Loading ──────────────────────────────────────────────────────────
@@ -859,8 +919,11 @@ const _UNNUMBERED_TO_NUMBERED: Record<string, string> = {
   glc_llm_coherence: "glc_005_llm_coherence",
 };
 
-// Serialize ReasoningConfig for signing (mirrors Python's _reasoning_config_to_dict with for_signing=True)
-function _reasoningConfigToSignableDict(reasoning: ReasoningConfig): Record<string, unknown> {
+// Serialize ReasoningConfig (mirrors Python's _reasoning_config_to_dict).
+// forSigning=true converts glc_005 score_threshold to integer basis points for
+// deterministic canonical JSON; forSigning=false keeps authored file units
+// (float in [0,1]) so the persisted YAML reloads to the same policy.
+function _reasoningConfigToDict(reasoning: ReasoningConfig, forSigning: boolean): Record<string, unknown> {
   const checksDict: Record<string, Record<string, unknown>> = {};
   for (const [name, check] of Object.entries(reasoning.checks)) {
     const canonical = _UNNUMBERED_TO_NUMBERED[name] ?? name;
@@ -868,7 +931,7 @@ function _reasoningConfigToSignableDict(reasoning: ReasoningConfig): Record<stri
     for (const [k, v] of Object.entries(check)) {
       d[k] = v;
     }
-    if (canonical === "glc_005_llm_coherence" && "score_threshold" in check) {
+    if (forSigning && canonical === "glc_005_llm_coherence" && "score_threshold" in check) {
       // Convert float to basis points for deterministic canonical JSON (mirrors Python for_signing=True)
       d["score_threshold"] = Math.round((check as GLCLLMCoherenceConfig).score_threshold * 10000);
     }
@@ -928,6 +991,17 @@ function _constitutionToSignableDictV2(c: Constitution): Record<string, unknown>
       if (!isDangerousKey(k)) identityDict[k] = v;
     }
   }
+  // Python carries an authored identity_claims key in _identity_dict whenever
+  // it is present — an explicit [] or null included, as the original extension
+  // value — so v2 binds field presence, not just non-empty lists. Claims are
+  // bound exactly as persisted (wire structure, provider signature included),
+  // so nothing about a claim can change without breaking the author signature.
+  // Constitutions without the key (all v2 vectors) are byte-unchanged.
+  if (c.identity.identity_claims !== undefined) {
+    identityDict.identity_claims = structuredClone(c.identity.identity_claims);
+  }
+  // The embedded `approval` chain is deliberately never emitted here: approval
+  // evidence is not an author field.
 
   const result: Record<string, unknown> = {
     schema_version: c.schema_version,
@@ -1037,7 +1111,7 @@ function _constitutionToSignableDictV2(c: Constitution): Record<string, unknown>
 
   // v2: reasoning emitted when present
   if (c.reasoning != null) {
-    result.reasoning = _reasoningConfigToSignableDict(c.reasoning);
+    result.reasoning = _reasoningConfigToDict(c.reasoning, true);
   }
 
   return result;
@@ -1055,6 +1129,44 @@ function _parseSigningVersion(scheme: string): number {
     throw new Error(`Malformed signature scheme version: ${scheme}`);
   }
   return n;
+}
+
+/**
+ * List authored controls present on `c` that the frozen v1 signable form does
+ * not bind, using the same default normalization as the loader and the v1/v2
+ * signable forms:
+ *   - reasoning: any reasoning block (v1 never emits it)
+ *   - cli_permissions.inspect_scripts: only when enabled (false/absent is the
+ *     loader default and behaves identically)
+ *   - version: only when non-default (the loader defaults it to "1.0")
+ *   - composition: an explicit block at the default ("visible") escalation
+ *     visibility. The block is authored policy (v2 signs its presence) but v1
+ *     emits composition only when non-default ("suppressed"), which v1 binds.
+ *   - identity.identity_claims: a non-empty claim list (the TS v1 form never
+ *     emitted claims; v2 binds them as part of identity). Python's v1 form
+ *     does carry them, so verifyConstitutionSignature accepts such a v1
+ *     signature only when it cryptographically covers the claims as persisted.
+ *
+ * The embedded `approval` chain is not listed: it is approver evidence, not
+ * author policy, and neither form signs it.
+ *
+ * Empty for policy the v1 form fully represents (e.g. historical v1 fixtures).
+ */
+export function listV1UnboundControls(c: Constitution): string[] {
+  const unbound: string[] = [];
+  const claims = c.identity.identity_claims;
+  if (Array.isArray(claims) && claims.length > 0) unbound.push("identity.identity_claims");
+  if (c.reasoning != null) unbound.push("reasoning");
+  // Exact complement of the v1 emit condition: any present block v1 leaves out.
+  const ev = c.composition?.escalation_visibility;
+  if (c.composition != null && !(ev && ev !== "visible")) {
+    unbound.push("composition");
+  }
+  if (c.cli_permissions != null && c.cli_permissions.inspect_scripts) {
+    unbound.push("cli_permissions.inspect_scripts");
+  }
+  if (c.version != null && c.version !== "1.0") unbound.push("version");
+  return unbound;
 }
 
 /**
@@ -1081,6 +1193,224 @@ export function computeCanonicalSignableJson(constitution: Constitution, signing
   return canonicalize(sanitized);
 }
 
+// ── Protocol policy hash ─────────────────────────────────────────────
+
+/** v2 signable fields that make up the protocol policy core (spec §5.3 "policy_hash scope"). */
+const POLICY_CORE_FIELDS = [
+  "identity",
+  "boundaries",
+  "trust_tiers",
+  "halt_conditions",
+  "invariants",
+  "authority_boundaries",
+  "trusted_sources",
+  "reasoning",
+] as const;
+
+/**
+ * Compute the protocol policy_hash of a constitution (Python
+ * `compute_constitution_hash`).
+ *
+ * Per spec §5.3, policy_hash covers a subset of the v2 signable fields:
+ * identity, boundaries, trust_tiers, halt_conditions, invariants,
+ * [authority_boundaries], [trusted_sources], [reasoning]. It does NOT cover
+ * provenance (including all signature metadata), schema_version,
+ * escalation_targets, cli_permissions, api_permissions, composition, version,
+ * or the stored policy_hash itself, so the result depends only on the policy
+ * content and is stable across re-signing, key rotation and signing version.
+ *
+ * Like Python, the projection is order-independent for authored lists:
+ * boundaries, halt_conditions and invariants are sorted by `id`, and each of
+ * trust_tiers.autonomous / requires_approval / prohibited is sorted by string.
+ * Ordering is by Unicode code point (Python `str` ordering), and the sort is
+ * stable. This applies to the hash projection only; v1/v2 signature material
+ * keeps the authored array order.
+ *
+ * Returns the 64-hex SHA-256 of the canonical JSON of that subset.
+ */
+export function computeConstitutionHash(constitution: Constitution): string {
+  const v2 = _constitutionToSignableDictV2(constitution);
+  const core: Record<string, unknown> = {};
+  for (const field of POLICY_CORE_FIELDS) {
+    if (field in v2) core[field] = v2[field];
+  }
+
+  const byId = (items: unknown): unknown[] =>
+    [...(items as Array<Record<string, unknown>>)].sort((a, b) =>
+      _comparePythonStr(String(a.id), String(b.id)),
+    );
+  const byValue = (items: unknown): unknown[] =>
+    [...((items ?? []) as unknown[])].sort((a, b) => _comparePythonStr(String(a), String(b)));
+
+  core.boundaries = byId(core.boundaries);
+  core.halt_conditions = byId(core.halt_conditions);
+  core.invariants = byId(core.invariants);
+  const tiers = core.trust_tiers as Record<string, unknown>;
+  core.trust_tiers = {
+    ...tiers,
+    autonomous: byValue(tiers.autonomous),
+    requires_approval: byValue(tiers.requires_approval),
+    prohibited: byValue(tiers.prohibited),
+  };
+
+  return hashObj(core);
+}
+
+/**
+ * Compare strings by Unicode code point, as Python's `str` ordering does.
+ * (JS `<` and the default sort compare UTF-16 code units, which order
+ * supplementary-plane characters before U+E000..U+FFFF.)
+ */
+function _comparePythonStr(a: string, b: string): number {
+  const ia = a[Symbol.iterator]();
+  const ib = b[Symbol.iterator]();
+  for (;;) {
+    const x = ia.next();
+    const y = ib.next();
+    if (x.done) return y.done ? 0 : -1;
+    if (y.done) return 1;
+    const cx = x.value.codePointAt(0)!;
+    const cy = y.value.codePointAt(0)!;
+    if (cx !== cy) return cx - cy;
+  }
+}
+
+/**
+ * The hash earlier releases of this SDK stored as policy_hash: SHA-256 of the
+ * sanitized signable dict at the signature's own signing version, with the
+ * signature block attached (value blanked) and policy_hash set to whatever the
+ * input carried before signing (`prior`).
+ */
+function _legacySignableHash(c: Constitution, signingVersion: number, prior: string | null): string {
+  return hashObj(constitutionToSignableDict({ ...c, policy_hash: prior }, signingVersion));
+}
+
+/**
+ * Scope of a stored policy_hash that historical releases of this SDK wrote.
+ *
+ * `prior_policy_hash` records what the document carried when it was signed:
+ * "none" (first signing) or "core" (re-signing a document whose stored hash
+ * was the protocol core hash of the same content, e.g. Python-signed).
+ */
+export interface LegacyPolicyHashScope {
+  scope: "ts_signable_form";
+  signing_version: number;
+  prior_policy_hash: "none" | "core";
+}
+
+export type ConstitutionPolicyHashStatus =
+  /** Stored hash equals the protocol policy core hash of the content. */
+  | "core"
+  /**
+   * Stored hash is a historical TypeScript SDK hash over the signable form
+   * (it covers signature metadata and is NOT the cross-SDK protocol hash).
+   * Only reported when the Ed25519 signature verifies under the supplied key.
+   */
+  | "legacy_ts_signable"
+  /** No policy_hash stored. */
+  | "missing"
+  /** Neither the core hash nor a cryptographically verified legacy form. */
+  | "unrecognized";
+
+export interface ConstitutionPolicyHashInspection {
+  status: ConstitutionPolicyHashStatus;
+  stored_policy_hash: string | null;
+  /** Protocol policy core hash recomputed from the content. */
+  core_policy_hash: string;
+  /** Raw Ed25519 result (scheme dispatch + v1 unbound-control guard), before the policy_hash check. */
+  signature_verified: boolean;
+  /** Present only when status is "legacy_ts_signable". */
+  legacy: LegacyPolicyHashScope | null;
+}
+
+/**
+ * Ed25519 verification of the signable bytes only. Returns the signing version
+ * on success, or null. Does not check policy_hash against the content.
+ */
+function _verifiedSigningVersion(constitution: Constitution, publicKey: KeyObject): number | null {
+  const sig = constitution.provenance.signature;
+  if (!sig?.value || !isEd25519Key(publicKey) || sig.key_id !== getKeyId(publicKey)) return null;
+  try {
+    const version = _parseSigningVersion(sig.scheme);
+    const candidates = version === 1
+      ? _v1SignableCandidates(constitution)
+      : [constitutionToSignableDict(constitution, version)];
+    const value = sig.value;
+    for (const dict of candidates) {
+      const data = Buffer.from(canonicalize(sanitizeForSigning(dict)), "utf-8");
+      if (verify(data, value, publicKey)) return version;
+    }
+  } catch {
+    // Malformed or unsupported signing material cannot authenticate a revision.
+  }
+  return null;
+}
+
+/**
+ * Classify the stored policy_hash. `verifiedVersion` must come from a
+ * successful Ed25519 verification, or be null; legacy forms are only
+ * recognized for cryptographically verified documents.
+ */
+function _classifyPolicyHash(
+  c: Constitution,
+  verifiedVersion: number | null,
+): { status: ConstitutionPolicyHashStatus; core: string; legacy: LegacyPolicyHashScope | null } {
+  const core = computeConstitutionHash(c);
+  const stored = c.policy_hash;
+  if (!stored) return { status: "missing", core, legacy: null };
+  if (stored === core) return { status: "core", core, legacy: null };
+  if (verifiedVersion !== null) {
+    const priors: Array<[LegacyPolicyHashScope["prior_policy_hash"], string | null]> = [
+      ["none", null],
+      ["core", core],
+    ];
+    for (const [label, prior] of priors) {
+      if (_legacySignableHash(c, verifiedVersion, prior) === stored) {
+        return {
+          status: "legacy_ts_signable",
+          core,
+          legacy: { scope: "ts_signable_form", signing_version: verifiedVersion, prior_policy_hash: label },
+        };
+      }
+    }
+  }
+  return { status: "unrecognized", core, legacy: null };
+}
+
+/**
+ * Report how a constitution's stored policy_hash relates to its content.
+ *
+ * - "core": the protocol policy hash (matches Python and receipts produced by
+ *   either SDK for this content).
+ * - "legacy_ts_signable": a hash written by an earlier release of this SDK over
+ *   the whole signable form, including signature metadata. It identifies only
+ *   this exact signed document, is not the cross-SDK protocol hash, and is
+ *   reported only when the signature verifies under `publicKey`. Re-sign with
+ *   signConstitution to migrate to the core hash.
+ * - "missing" / "unrecognized": no hash, or a hash that is neither of the
+ *   above (including legacy-shaped hashes without a valid signature).
+ *
+ * Limit: a legacy hash is recognized only if the document carried no
+ * policy_hash, or the core hash of the same content, when it was signed. A
+ * document re-signed by an earlier release while carrying a previous legacy
+ * hash cannot be reproduced (that prior value is not stored anywhere) and is
+ * reported "unrecognized"; verifyConstitutionSignature fails closed for it.
+ */
+export function inspectConstitutionPolicyHash(
+  constitution: Constitution,
+  publicKey: KeyObject,
+): ConstitutionPolicyHashInspection {
+  const verifiedVersion = _verifiedSigningVersion(constitution, publicKey);
+  const { status, core, legacy } = _classifyPolicyHash(constitution, verifiedVersion);
+  return {
+    status,
+    stored_policy_hash: constitution.policy_hash ?? null,
+    core_policy_hash: core,
+    signature_verified: verifiedVersion !== null,
+    legacy,
+  };
+}
+
 /**
  * Verify a constitution's Ed25519 signature.
  *
@@ -1089,40 +1419,109 @@ export function computeCanonicalSignableJson(constitution: Constitution, signing
  * the boolean return contract for callers).
  *
  * Returns false for unsigned constitutions.
+ *
+ * A constitution_sig_v1 signature is trusted only for policy the frozen v1
+ * form fully binds. If the constitution also carries controls v1 omits (see
+ * listV1UnboundControls), those rules are unsigned — the Ed25519 check alone
+ * would still pass — so verification returns false. Historical v1-only
+ * constitutions are unaffected.
+ *
+ * The one exception is identity.identity_claims. Python's v1 form flattens
+ * the authored claims into identity (via _identity_dict), so a Python v1
+ * signature can authenticate them. That form is indistinguishable from an
+ * injection by inspection alone, so it is recognized only by the
+ * cryptographic check: when claims are authored, the signature must verify
+ * over the frozen v1 bytes plus identity.identity_claims exactly as
+ * persisted. A non-empty claim list is never accepted under the frozen
+ * claim-free bytes (that would mean the claims are unsigned).
+ *
+ * A stored policy_hash must also match the content: either the protocol core
+ * hash (computeConstitutionHash) or a historical TS signable-form hash that
+ * this signature authenticates (see inspectConstitutionPolicyHash). Any other
+ * stored hash returns false even when the Ed25519 check passes, so receipts
+ * are never bound to a hash that does not describe the signed policy.
  */
 export function verifyConstitutionSignature(
   constitution: Constitution,
   publicKey: KeyObject,
 ): boolean {
-  const sig = constitution.provenance.signature;
-  if (!sig || !sig.value) return false;
+  const version = _verifiedSigningVersion(constitution, publicKey);
+  if (version === null) return false;
+  return _classifyPolicyHash(constitution, version).status !== "unrecognized";
+}
 
-  const expectedKeyId = getKeyId(publicKey);
-  if (sig.key_id !== expectedKeyId) return false;
-
-  let signableDict: Record<string, unknown>;
-  try {
-    const version = _parseSigningVersion(sig.scheme);
-    signableDict = constitutionToSignableDict(constitution, version);
-  } catch {
-    // Unrecognized scheme, malformed scheme, or unsupported version: not verifiable
-    return false;
+/**
+ * The v1 signable forms a constitution_sig_v1 signature may legitimately
+ * cover (empty when v1 cannot be trusted at all):
+ *   - the frozen TS v1 form, unless a non-empty claim list is authored;
+ *   - Python's v1 form (frozen form + identity.identity_claims as persisted)
+ *     whenever the identity_claims key is authored.
+ * Every other control v1 omits still makes the signature untrusted.
+ */
+function _v1SignableCandidates(c: Constitution): Record<string, unknown>[] {
+  const unbound = listV1UnboundControls(c);
+  if (unbound.some((u) => u !== "identity.identity_claims")) return [];
+  const candidates: Record<string, unknown>[] = [];
+  if (unbound.length === 0) candidates.push(_constitutionToSignableDictV1(c));
+  if (c.identity.identity_claims !== undefined) {
+    const withClaims = _constitutionToSignableDictV1(c);
+    (withClaims.identity as Record<string, unknown>).identity_claims = structuredClone(c.identity.identity_claims);
+    candidates.push(withClaims);
   }
-
-  const sanitized = sanitizeForSigning(signableDict);
-  const canonical = canonicalize(sanitized);
-  const data = Buffer.from(canonical, "utf-8");
-
-  return verify(data, sig.value, publicKey);
+  return candidates;
 }
 
 // ── Constitution signing ─────────────────────────────────────────────
 
 /**
+ * Describe embedded approval evidence that a new author signature would
+ * silently invalidate, or null when the `approval` block can be retained.
+ *
+ * Which revision a record approves cannot be decided from policy_hash: a
+ * Python exact-revision approval's `content_hash` covers the full signed
+ * document (author signature included), so it differs from the narrow
+ * policy_hash yet is invalidated by any re-sign; and histories chain to that
+ * same evidence. Any real record therefore blocks signing, whether or not the
+ * new policy_hash would be stable. Only an absent/null block, or one with no
+ * records and no other populated fields, is carried through.
+ */
+function _unretainableEmbeddedApproval(c: Constitution): string | null {
+  const approval = c.approval;
+  if (approval === undefined || approval === null) return null;
+  if (!isPlainRecord(approval)) return "a non-object `approval` value";
+  const records = approval.records;
+  if (Array.isArray(records)) {
+    if (records.length > 0) return `${records.length} approval record(s)`;
+  } else if (records !== undefined && records !== null) {
+    return "a malformed `approval.records` value";
+  }
+  const populated = Object.keys(approval).filter((k) => k !== "records" && approval[k] != null);
+  if (populated.length > 0) return `populated approval field(s) ${populated.join(", ")}`;
+  return null;
+}
+
+/**
  * Compute policy_hash and add Ed25519 signature to a constitution.
  *
+ * policy_hash is the protocol policy core hash (computeConstitutionHash), so
+ * re-signing the same policy yields the same policy_hash regardless of signer,
+ * key, time, signing version or any stale policy_hash on the input.
+ *
  * signingVersion defaults to 2 (SAN-492). Pass signingVersion=1 only to
- * re-sign legacy constitutions under the v1 canonical form.
+ * re-sign legacy constitutions under the v1 canonical form. v1 signing throws
+ * if the constitution carries authored controls the frozen v1 form omits
+ * (see listV1UnboundControls), since the signature could not bind them.
+ *
+ * identity.identity_claims is carried into the result verbatim and bound by
+ * the v2 signature (field presence included).
+ *
+ * Signing refuses (throws before anything is computed or signed, so callers
+ * such as `sanna sign` write nothing) whenever the constitution embeds real
+ * approval evidence — any approval record, exact-revision or history — since
+ * a new author signature would silently invalidate it (see
+ * _unretainableEmbeddedApproval). To proceed deliberately, remove or archive
+ * the embedded `approval` block, sign, and obtain a fresh approval for the new
+ * revision. An absent, null or record-free `approval` block is carried through.
  *
  * Returns a new constitution object with provenance.signature populated.
  */
@@ -1132,6 +1531,28 @@ export function signConstitution(
   signedBy: string,
   signingVersion: number = 2,
 ): Constitution {
+  // Refuse non-Ed25519 keys before deriving a key_id or stamping a scheme.
+  assertEd25519Key(privateKey, "private", "Constitution signing key");
+  const embeddedApproval = _unretainableEmbeddedApproval(constitution);
+  if (embeddedApproval !== null) {
+    throw new Error(
+      `Refusing to re-sign: the constitution embeds ${embeddedApproval}. Approval records bind the ` +
+        "exact signed revision, so a new signature would silently invalidate that approval evidence. " +
+        "Remove or archive the embedded `approval` block explicitly, sign, then obtain a fresh approval " +
+        "for the new revision.",
+    );
+  }
+
+  if (signingVersion === 1) {
+    const unbound = listV1UnboundControls(constitution);
+    if (unbound.length > 0) {
+      throw new Error(
+        `constitution_sig_v1 cannot bind authored controls its frozen form omits: ` +
+          `${unbound.join(", ")}. Sign with signing version 2 instead.`,
+      );
+    }
+  }
+
   const keyId = getKeyId(privateKey);
 
   const sigBlock: ConstitutionSignature = {
@@ -1145,12 +1566,11 @@ export function signConstitution(
   const signed: Constitution = structuredClone(constitution);
   signed.provenance = { ...signed.provenance, signature: sigBlock };
 
-  // Pass 1: compute policy_hash (signable dict still has policy_hash=null)
-  const preDict = constitutionToSignableDict(signed, signingVersion);
-  const preSanitized = sanitizeForSigning(preDict);
-  signed.policy_hash = hashObj(preSanitized);
+  // Protocol policy hash: content only, independent of the signature block,
+  // signing version and any policy_hash the input already carried.
+  signed.policy_hash = computeConstitutionHash(signed);
 
-  // Pass 2: rebuild signable dict with correct policy_hash, then sign
+  // Sign the signable dict, which binds that policy_hash.
   const signableDict = constitutionToSignableDict(signed, signingVersion);
   const sanitized = sanitizeForSigning(signableDict);
   const canonical = canonicalize(sanitized);
@@ -1163,21 +1583,82 @@ export function signConstitution(
 }
 
 /**
+ * Build the persisted (YAML) form of a constitution. NOT a signing form —
+ * never canonicalize or sign this dict.
+ *
+ * Starts from the frozen v1 signable shape, which is the historical save output
+ * and keeps unauthored optional CLI/API fields absent rather than null (so v1
+ * signatures still verify after reload). It then adds the authored fields the
+ * v1 form omits, so policy covered by a v2 signature survives
+ * save → reload → verify and no authored rule is silently dropped (a v1
+ * signature never covers these; verifyConstitutionSignature rejects v1
+ * signatures alongside them rather than losing them on save):
+ *   - cli_permissions.inspect_scripts
+ *   - composition whenever present, including the default escalation_visibility
+ *     (v2 signs presence of the block itself)
+ *   - version when non-default (the loader defaults it to "1.0")
+ *   - reasoning, with thresholds in authored file units (not basis points)
+ *   - identity.identity_claims, verbatim (including provider signatures)
+ *   - the top-level embedded `approval` chain, verbatim (all records/history)
+ * Neither v1 nor v2 canonicalization, nor policy_hash, is affected.
+ */
+function _constitutionToPersistedDict(c: Constitution): Record<string, unknown> {
+  const dict = _constitutionToSignableDictV1(c);
+
+  if (c.identity.identity_claims !== undefined) {
+    (dict.identity as Record<string, unknown>).identity_claims = structuredClone(c.identity.identity_claims);
+  }
+
+  // Restore actual signature value (_constitutionToSignableDictV1 blanks it)
+  if (c.provenance.signature?.value) {
+    const prov = dict.provenance as Record<string, unknown>;
+    const sig = prov.signature as Record<string, unknown>;
+    sig.value = c.provenance.signature.value;
+  }
+
+  if (c.cli_permissions != null && c.cli_permissions.inspect_scripts !== undefined) {
+    const v1Cli = dict.cli_permissions as Record<string, unknown>;
+    dict.cli_permissions = {
+      mode: v1Cli.mode,
+      justification_required: v1Cli.justification_required,
+      inspect_scripts: c.cli_permissions.inspect_scripts,
+      commands: v1Cli.commands,
+      invariants: v1Cli.invariants,
+    };
+  }
+
+  // v1 already emits a non-default composition in place; append the default one.
+  if (c.composition != null && !("composition" in dict)) {
+    dict.composition = { escalation_visibility: c.composition.escalation_visibility ?? "visible" };
+  }
+
+  if (c.version != null && c.version !== "1.0") {
+    dict.version = c.version;
+  }
+
+  // js-yaml 4 omits undefined mapping values natively; nested values are kept as-is.
+  if (c.reasoning != null) {
+    dict.reasoning = _reasoningConfigToDict(c.reasoning, false);
+  }
+
+  if (c.approval !== undefined) {
+    dict.approval = structuredClone(c.approval);
+  }
+
+  return dict;
+}
+
+/**
  * Serialize a constitution to YAML and write to a file.
+ *
+ * The persisted form preserves all supported authored policy regardless of
+ * signature scheme; see _constitutionToPersistedDict.
  */
 export function saveConstitution(constitution: Constitution, path: string): void {
   const dir = dirname(path);
   if (dir) mkdirSync(dir, { recursive: true });
 
-  // signingVersion=1: preserve existing customer-visible YAML output (SAN-492)
-  const dict = constitutionToSignableDict(constitution, 1);
-
-  // Restore actual signature value (_constitutionToSignableDictV1 blanks it)
-  if (constitution.provenance.signature?.value) {
-    const prov = dict.provenance as Record<string, unknown>;
-    const sig = prov.signature as Record<string, unknown>;
-    sig.value = constitution.provenance.signature.value;
-  }
+  const dict = _constitutionToPersistedDict(constitution);
 
   // Use sanna_constitution instead of schema_version at top level
   const output: Record<string, unknown> = { sanna_constitution: dict.schema_version };

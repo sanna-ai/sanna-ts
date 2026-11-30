@@ -1,6 +1,16 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  mkdtempSync,
+  rmSync,
+  readFileSync,
+  existsSync,
+  writeFileSync,
+  symlinkSync,
+  linkSync,
+  unlinkSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import yaml from "js-yaml";
 import AdmZip from "adm-zip";
@@ -16,8 +26,22 @@ import {
   signReceipt,
   verifyReceipt,
   createBundle,
+  createApprovalRequest,
+  signApproval,
+  createConstitutionApproval,
+  addConstitutionApproval,
+  verifyConstitutionApproval,
+  buildReceiptConstitutionRef,
+  getKeyId,
+  APPROVAL_ENVELOPE_FORMAT,
 } from "@sanna-ai/core";
+import type { KeyObject } from "node:crypto";
 import type { Constitution, CheckResult } from "@sanna-ai/core";
+import { POLICY_PRESERVATION_YAML, policySemantics } from "../../core/tests/fixtures/policy-semantics.js";
+import { PYTHON_APPROVED_YAML } from "../../core/tests/fixtures/identity-approval.js";
+import { constitutionToSignableDict, computeCanonicalSignableJson } from "../../core/src/constitution.js";
+import { sign } from "../../core/src/crypto.js";
+import { hashObj } from "../../core/src/hashing.js";
 
 function makeConstitution(): Constitution {
   return {
@@ -145,6 +169,218 @@ describe("CLI Commands (unit tests via imports)", () => {
       expect(reloaded.provenance.signature).toBeTruthy();
       expect(reloaded.provenance.signature!.value).toBeTruthy();
       expect(verifyConstitutionSignature(reloaded, keypair.publicKey)).toBe(true);
+    });
+
+    it("sanna sign preserves authored policy and the output passes verify-constitution", async () => {
+      const { runSign } = await import("../src/commands/sign.js");
+      const { runVerifyConstitution } = await import("../src/commands/verify-constitution.js");
+      const keypair = generateKeypair("cli-policy");
+      const keyPath = join(tmpDir, "signer.key");
+      const pubPath = join(tmpDir, "signer.pub");
+      writeFileSync(keyPath, exportPrivateKeyPem(keypair.privateKey));
+      writeFileSync(pubPath, exportPublicKeyPem(keypair.publicKey));
+      const outputPath = join(tmpDir, "signed.yaml");
+
+      const logs: string[] = [];
+      const errs: string[] = [];
+      const origLog = console.log;
+      const origErr = console.error;
+      console.log = (...args: unknown[]) => logs.push(args.join(" "));
+      console.error = (...args: unknown[]) => errs.push(args.join(" "));
+      try {
+        process.exitCode = 0;
+        await runSign(POLICY_PRESERVATION_YAML, { privateKey: keyPath, signedBy: "signer@sanna.dev", output: outputPath });
+        await runVerifyConstitution(outputPath, { publicKey: pubPath });
+      } finally {
+        console.log = origLog;
+        console.error = origErr;
+      }
+      expect(errs).toEqual([]);
+      expect(process.exitCode).toBe(0);
+      expect(logs.join("\n")).toContain("Status:    VERIFIED");
+      expect(logs.join("\n")).toContain("scheme=constitution_sig_v2");
+
+      // Persisted semantics match the authored rules (signature/policy_hash aside).
+      expect(policySemantics(loadConstitution(outputPath))).toEqual(
+        policySemantics(loadConstitution(POLICY_PRESERVATION_YAML)),
+      );
+    });
+
+    it("verify-constitution rejects a v1 signature alongside unsigned extended rules", async () => {
+      const { runVerifyConstitution } = await import("../src/commands/verify-constitution.js");
+      const keypair = generateKeypair("cli-v1-guard");
+      const pubPath = join(tmpDir, "v1.pub");
+      writeFileSync(pubPath, exportPublicKeyPem(keypair.publicKey));
+
+      // Legacy v1 signature over v1-only policy (inspect_scripts at its default).
+      const base: Constitution = {
+        ...makeConstitution(),
+        cli_permissions: { mode: "strict", justification_required: true, inspect_scripts: false, commands: [], invariants: [] },
+      };
+      const signed = signConstitution(base, keypair.privateKey, "test@sanna.dev", 1);
+      const v1Path = join(tmpDir, "v1.yaml");
+      saveConstitution(signed, v1Path);
+
+      // Same file with inspect_scripts enabled and reasoning appended after signing;
+      // neither changes the frozen v1 bytes, so only the guard can catch it.
+      const extended = yaml.load(readFileSync(v1Path, "utf-8")) as Record<string, any>;
+      extended.cli_permissions.inspect_scripts = true;
+      extended.reasoning = { require_justification_for: ["must_escalate"], checks: {} };
+      const extPath = join(tmpDir, "v1-extended.yaml");
+      writeFileSync(extPath, yaml.dump(extended));
+
+      const run = async (path: string) => {
+        const logs: string[] = [];
+        const errs: string[] = [];
+        const origLog = console.log;
+        const origErr = console.error;
+        console.log = (...args: unknown[]) => logs.push(args.join(" "));
+        console.error = (...args: unknown[]) => errs.push(args.join(" "));
+        try {
+          process.exitCode = 0;
+          await runVerifyConstitution(path, { publicKey: pubPath });
+          return { logs: logs.join("\n"), errs: errs.join("\n"), code: process.exitCode };
+        } finally {
+          console.log = origLog;
+          console.error = origErr;
+          process.exitCode = 0;
+        }
+      };
+
+      const ok = await run(v1Path);
+      expect(ok.code).toBe(0);
+      expect(ok.logs).toContain("scheme=constitution_sig_v1");
+      expect(ok.logs).toContain("Status:    VERIFIED");
+
+      const bad = await run(extPath);
+      expect(bad.code).toBe(1);
+      expect(bad.logs).not.toContain("VERIFIED");
+      expect(bad.errs).toContain("constitution_sig_v1 does not cover");
+      expect(bad.errs).toContain("reasoning");
+      expect(bad.errs).toContain("cli_permissions.inspect_scripts");
+    });
+
+    it("explicit v1 signing of extended policy throws; default signing stays v2", () => {
+      const keypair = generateKeypair("cli-v1-sign");
+      const authored = loadConstitution(POLICY_PRESERVATION_YAML);
+      expect(() => signConstitution(authored, keypair.privateKey, "test@sanna.dev", 1)).toThrow(
+        /constitution_sig_v1 cannot bind/,
+      );
+      const signed = signConstitution(authored, keypair.privateKey, "test@sanna.dev");
+      expect(signed.provenance.signature!.scheme).toBe("constitution_sig_v2");
+    });
+
+    it("sanna sign refuses (writing nothing) to invalidate a genuine Python approval; claims kept once approval is removed", async () => {
+      const { runSign } = await import("../src/commands/sign.js");
+      const { runVerifyConstitution } = await import("../src/commands/verify-constitution.js");
+      const keypair = generateKeypair("cli-claims");
+      const keyPath = join(tmpDir, "claims.key");
+      const pubPath = join(tmpDir, "claims.pub");
+      writeFileSync(keyPath, exportPrivateKeyPem(keypair.privateKey));
+      writeFileSync(pubPath, exportPublicKeyPem(keypair.publicKey));
+
+      // Exact-revision approval (content_hash ≠ policy_hash): in-place and
+      // --output signing both refuse before any write.
+      const approvedPath = join(tmpDir, "approved.yaml");
+      const refusedOut = join(tmpDir, "refused-out.yaml");
+      writeFileSync(approvedPath, PYTHON_APPROVED_YAML, "utf-8");
+      await expect(runSign(approvedPath, { privateKey: keyPath })).rejects.toThrow(/Refusing to re-sign/);
+      await expect(runSign(approvedPath, { privateKey: keyPath, output: refusedOut })).rejects.toThrow(
+        /Refusing to re-sign/,
+      );
+      expect(readFileSync(approvedPath, "utf-8")).toBe(PYTHON_APPROVED_YAML);
+      expect(existsSync(refusedOut)).toBe(false);
+
+      // Approval explicitly removed: signing proceeds and carries the claims unchanged.
+      const source = yaml.load(PYTHON_APPROVED_YAML) as Record<string, any>;
+      delete source.approval;
+      const unapprovedPath = join(tmpDir, "unapproved.yaml");
+      writeFileSync(unapprovedPath, yaml.dump(source, { lineWidth: -1 }), "utf-8");
+      const outPath = join(tmpDir, "unapproved-signed.yaml");
+
+      const logs: string[] = [];
+      const errs: string[] = [];
+      const origLog = console.log;
+      const origErr = console.error;
+      console.log = (...args: unknown[]) => logs.push(args.join(" "));
+      console.error = (...args: unknown[]) => errs.push(args.join(" "));
+      try {
+        process.exitCode = 0;
+        await runSign(unapprovedPath, { privateKey: keyPath, signedBy: "signer@sanna.dev", output: outPath });
+        await runVerifyConstitution(outPath, { publicKey: pubPath });
+      } finally {
+        console.log = origLog;
+        console.error = origErr;
+      }
+      expect(errs).toEqual([]);
+      expect(process.exitCode).toBe(0);
+      expect(logs.join("\n")).toContain("Status:    VERIFIED");
+
+      const saved = yaml.load(readFileSync(outPath, "utf-8")) as Record<string, any>;
+      expect(saved.identity.identity_claims).toEqual(source.identity.identity_claims);
+      expect("approval" in saved).toBe(false);
+    });
+
+    it("verify-constitution reports policy_hash scope: core, legacy TS, and content mismatch", async () => {
+      const { runVerifyConstitution } = await import("../src/commands/verify-constitution.js");
+      const keypair = generateKeypair("cli-policy-hash");
+      const pubPath = join(tmpDir, "ph.pub");
+      writeFileSync(pubPath, exportPublicKeyPem(keypair.publicKey));
+
+      // Correctly signed with a caller-chosen stored policy_hash (v2 bytes).
+      const signWithHash = (c: Constitution, policyHash: string | null, signedAt: string): Constitution => {
+        const s = structuredClone(c);
+        s.provenance = {
+          ...s.provenance,
+          signature: {
+            value: "", key_id: getKeyId(keypair.privateKey), signed_by: "test@sanna.dev",
+            signed_at: signedAt, scheme: "constitution_sig_v2",
+          },
+        };
+        // null: replay the pre-fix SDK (hash of the signable dict as it stands).
+        s.policy_hash = policyHash ?? hashObj(constitutionToSignableDict(s, 2));
+        s.provenance.signature!.value = sign(
+          Buffer.from(computeCanonicalSignableJson(s, 2), "utf-8"),
+          keypair.privateKey,
+        );
+        return s;
+      };
+
+      const run = async (c: Constitution, name: string) => {
+        const path = join(tmpDir, name);
+        saveConstitution(c, path);
+        const logs: string[] = [];
+        const errs: string[] = [];
+        const origLog = console.log;
+        const origErr = console.error;
+        console.log = (...args: unknown[]) => logs.push(args.join(" "));
+        console.error = (...args: unknown[]) => errs.push(args.join(" "));
+        try {
+          process.exitCode = 0;
+          await runVerifyConstitution(path, { publicKey: pubPath });
+          return { logs: logs.join("\n"), errs: errs.join("\n"), code: process.exitCode };
+        } finally {
+          console.log = origLog;
+          console.error = origErr;
+          process.exitCode = 0;
+        }
+      };
+
+      const current = await run(signConstitution(makeConstitution(), keypair.privateKey, "test@sanna.dev"), "core.yaml");
+      expect(current.code).toBe(0);
+      expect(current.logs).toContain("Hash:      VALID");
+      expect(current.logs).toContain("Status:    VERIFIED");
+
+      const legacy = await run(signWithHash(makeConstitution(), null, "2026-02-01T00:00:00.000Z"), "legacy.yaml");
+      expect(legacy.code).toBe(0);
+      expect(legacy.logs).toContain("Hash:      LEGACY");
+      expect(legacy.logs).toContain("not the cross-SDK protocol policy hash");
+      expect(legacy.logs).toContain("Status:    VERIFIED");
+
+      const fabricated = await run(signWithHash(makeConstitution(), "ab".repeat(32), "2026-02-02T00:00:00.000Z"), "fab.yaml");
+      expect(fabricated.code).toBe(1);
+      expect(fabricated.logs).not.toContain("VERIFIED");
+      expect(fabricated.errs).toContain("does not match the constitution content");
     });
   });
 
@@ -610,99 +846,785 @@ describe("CLI Commands (unit tests via imports)", () => {
   });
 
   describe("approve", () => {
-    it("should approve a signed constitution", async () => {
-      const { runApprove } = await import("../src/commands/approve.js");
-      const keypair = generateKeypair();
-      const constitution = signConstitution(makeConstitution(), keypair.privateKey, "test@sanna.dev");
-      const constPath = join(tmpDir, "constitution.yaml");
-      saveConstitution(constitution, constPath);
+    function keyFiles(name: string) {
+      const kp = generateKeypair();
+      const keyPath = join(tmpDir, `${name}.key`);
+      const pubPath = join(tmpDir, `${name}.pub`);
+      writeFileSync(keyPath, exportPrivateKeyPem(kp.privateKey));
+      writeFileSync(pubPath, exportPublicKeyPem(kp.publicKey));
+      return { kp, keyPath, pubPath };
+    }
 
-      const keyPath = join(tmpDir, "approver.key");
-      writeFileSync(keyPath, exportPrivateKeyPem(keypair.privateKey));
-
-      const approvalFile = join(tmpDir, "constitution.approval.json");
-
-      const logs: string[] = [];
+    async function captured(fn: () => Promise<void>): Promise<{ exitCode: number; out: string }> {
+      const lines: string[] = [];
       const origLog = console.log;
-      console.log = (...args: unknown[]) => logs.push(args.join(" "));
+      const origErr = console.error;
+      console.log = (...args: unknown[]) => lines.push(args.join(" "));
+      console.error = (...args: unknown[]) => lines.push(args.join(" "));
+      process.exitCode = 0;
       try {
-        await runApprove(constPath, { privateKey: keyPath, approvalFile });
+        await fn();
       } finally {
         console.log = origLog;
-      }
-
-      expect(existsSync(approvalFile)).toBe(true);
-      const request = JSON.parse(readFileSync(approvalFile, "utf-8"));
-      expect(request.status).toBe("approved");
-      expect(request.approvals.length).toBe(1);
-    });
-
-    it("should reject unsigned constitution", async () => {
-      const { runApprove } = await import("../src/commands/approve.js");
-      const keypair = generateKeypair();
-      const constitution = makeConstitution();
-      const constPath = join(tmpDir, "unsigned.yaml");
-      saveConstitution(constitution, constPath);
-
-      const keyPath = join(tmpDir, "approver.key");
-      writeFileSync(keyPath, exportPrivateKeyPem(keypair.privateKey));
-
-      const logs: string[] = [];
-      const origErr = console.error;
-      console.error = (...args: unknown[]) => logs.push(args.join(" "));
-      try {
-        process.exitCode = 0;
-        await runApprove(constPath, { privateKey: keyPath });
-      } finally {
         console.error = origErr;
       }
-      expect(process.exitCode).toBe(1);
+      const exitCode = Number(process.exitCode ?? 0);
       process.exitCode = 0;
+      return { exitCode, out: lines.join("\n") };
+    }
+
+    function signedFixture(name = "constitution") {
+      const author = keyFiles(`${name}-author`);
+      const a = keyFiles(`${name}-approver-a`);
+      const b = keyFiles(`${name}-approver-b`);
+      const constPath = join(tmpDir, `${name}.yaml`);
+      saveConstitution(
+        signConstitution(makeConstitution(), author.kp.privateKey, "test@sanna.dev"),
+        constPath,
+      );
+      const approvalFile = join(tmpDir, `${name}.approval.json`);
+      return { author, a, b, constPath, approvalFile };
+    }
+
+    /**
+     * Without trustedAuthorKey: a historical receipt whose constitution_ref
+     * carries only document_id/policy_hash. With it: the producer's
+     * constitution_ref (buildReceiptConstitutionRef, as the MCP server emits),
+     * including the author-signature reference to the exact revision.
+     */
+    function writeReceiptFor(constPath: string, trustedAuthorKey?: KeyObject): string {
+      const constitution_ref = trustedAuthorKey
+        ? buildReceiptConstitutionRef(loadConstitution(constPath), trustedAuthorKey)
+        : {
+            document_id: "cli-test-agent/1.0",
+            policy_hash: loadConstitution(constPath).policy_hash,
+            version: "1.0",
+          };
+      const receipt = generateReceipt({
+        correlation_id: "approval-verify",
+        inputs: { q: "test" },
+        outputs: { r: "result" },
+        checks: [{ check_id: "C1", passed: true, severity: "info", evidence: null }],
+        constitution_ref,
+      });
+      // Receipt signed by a separate receipt key; its public key sits next to it.
+      const receiptKey = generateKeypair();
+      signReceipt(receipt as unknown as Record<string, unknown>, receiptKey.privateKey, "test");
+      const receiptPath = join(tmpDir, `receipt-${Math.random().toString(16).slice(2)}.json`);
+      writeFileSync(receiptPath, JSON.stringify(receipt, null, 2));
+      writeFileSync(`${receiptPath}.pub`, exportPublicKeyPem(receiptKey.publicKey));
+      return receiptPath;
+    }
+
+    async function verifyJson(
+      receiptPath: string,
+      opts: Record<string, unknown>,
+    ): Promise<{ exitCode: number; result: Record<string, unknown> }> {
+      const { runVerify } = await import("../src/commands/verify.js");
+      const { exitCode, out } = await captured(() =>
+        runVerify(receiptPath, {
+          format: "json",
+          publicKey: `${receiptPath}.pub`,
+          ...opts,
+        } as Parameters<typeof runVerify>[1]),
+      );
+      return { exitCode, result: JSON.parse(out) as Record<string, unknown> };
+    }
+
+    it("approves a signed constitution with a trusted author key (quorum 1)", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { author, a, constPath, approvalFile } = signedFixture();
+
+      const r = await captured(() => runApprove(constPath, {
+        privateKey: a.keyPath,
+        authorPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath],
+        approvalFile,
+      }));
+      expect(r.exitCode).toBe(0);
+
+      const env = JSON.parse(readFileSync(approvalFile, "utf-8"));
+      expect(env.format).toBe(APPROVAL_ENVELOPE_FORMAT);
+      expect(env.status).toBe("approved");
+      expect(env.approvals.length).toBe(1);
+      const v = verifyConstitutionApproval(
+        env, loadConstitution(constPath), author.kp.publicKey, [a.kp.publicKey],
+      );
+      expect(v.accepted).toBe(true);
     });
 
-    it("should add to existing approval requiring multiple approvers", async () => {
+    it("rejects an unsigned constitution", async () => {
       const { runApprove } = await import("../src/commands/approve.js");
-      const keypair1 = generateKeypair();
-      const keypair2 = generateKeypair();
-      const constitution = signConstitution(makeConstitution(), keypair1.privateKey, "test@sanna.dev");
-      const constPath = join(tmpDir, "multi.yaml");
-      saveConstitution(constitution, constPath);
+      const a = keyFiles("unsigned-approver");
+      const constPath = join(tmpDir, "unsigned.yaml");
+      saveConstitution(makeConstitution(), constPath);
+      const approvalFile = join(tmpDir, "unsigned.approval.json");
 
-      const keyPath1 = join(tmpDir, "approver1.key");
-      const keyPath2 = join(tmpDir, "approver2.key");
-      writeFileSync(keyPath1, exportPrivateKeyPem(keypair1.privateKey));
-      writeFileSync(keyPath2, exportPrivateKeyPem(keypair2.privateKey));
+      const r = await captured(() => runApprove(constPath, {
+        privateKey: a.keyPath,
+        authorPublicKey: a.pubPath,
+        approverPublicKey: [a.pubPath],
+        approvalFile,
+      }));
+      expect(r.exitCode).toBe(1);
+      expect(existsSync(approvalFile)).toBe(false);
+    });
 
-      const approvalFile = join(tmpDir, "multi.approval.json");
+    it("requires a trusted author key independent of the document", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { a, constPath, approvalFile } = signedFixture();
+      const r = await captured(() => runApprove(constPath, {
+        privateKey: a.keyPath,
+        approverPublicKey: [a.pubPath],
+        approvalFile,
+      } as Parameters<typeof runApprove>[1]));
+      expect(r.exitCode).toBe(1);
+      expect(existsSync(approvalFile)).toBe(false);
+    });
 
-      const logs: string[] = [];
-      const origLog = console.log;
-      console.log = (...args: unknown[]) => logs.push(args.join(" "));
-      try {
-        // First approval — creates request requiring 2
-        await runApprove(constPath, {
-          privateKey: keyPath1,
-          approvalFile,
-          requiredApprovals: "2",
-        });
+    it("refuses when the author signature does not verify under the trusted key", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { a, constPath, approvalFile } = signedFixture();
+      const impostor = keyFiles("impostor");
+      const r = await captured(() => runApprove(constPath, {
+        privateKey: a.keyPath,
+        authorPublicKey: impostor.pubPath,
+        approverPublicKey: [a.pubPath],
+        approvalFile,
+      }));
+      expect(r.exitCode).toBe(1);
+      expect(r.out).toMatch(/author/i);
+      expect(existsSync(approvalFile)).toBe(false);
+    });
 
-        // After first approval, status should still be pending
-        let request = JSON.parse(readFileSync(approvalFile, "utf-8"));
-        expect(request.status).toBe("pending");
-        expect(request.approvals.length).toBe(1);
+    it("honest sequential quorum=2 with two distinct trusted keys: pending then verified", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { author, a, b, constPath, approvalFile } = signedFixture();
+      const trusted = [a.pubPath, b.pubPath];
 
-        // Second approval
-        await runApprove(constPath, {
-          privateKey: keyPath2,
-          approvalFile,
-        });
+      let r = await captured(() => runApprove(constPath, {
+        privateKey: a.keyPath,
+        authorPublicKey: author.pubPath,
+        approverPublicKey: trusted,
+        requiredApprovals: "2",
+        approvalFile,
+      }));
+      expect(r.exitCode).toBe(0);
+      let env = JSON.parse(readFileSync(approvalFile, "utf-8"));
+      expect(env.status).toBe("pending");
+      expect(env.approvals.length).toBe(1);
 
-        request = JSON.parse(readFileSync(approvalFile, "utf-8"));
-        expect(request.status).toBe("approved");
-        expect(request.approvals.length).toBe(2);
-      } finally {
-        console.log = origLog;
+      const receiptPath = writeReceiptFor(constPath, author.kp.publicKey);
+      const pendingVerify = await verifyJson(receiptPath, {
+        constitution: constPath,
+        constitutionPublicKey: author.pubPath,
+        approverPublicKey: trusted,
+        approvalFile,
+      });
+      expect(pendingVerify.exitCode).toBe(1);
+      expect(pendingVerify.result.approval_valid).toBe(false);
+
+      // Second approver reuses the authenticated terms (no quorum flag needed).
+      r = await captured(() => runApprove(constPath, {
+        privateKey: b.keyPath,
+        authorPublicKey: author.pubPath,
+        approverPublicKey: trusted,
+        approvalFile,
+      }));
+      expect(r.exitCode).toBe(0);
+      env = JSON.parse(readFileSync(approvalFile, "utf-8"));
+      expect(env.status).toBe("approved");
+      expect(env.approvals.length).toBe(2);
+
+      const ok = await verifyJson(receiptPath, {
+        constitution: constPath,
+        constitutionPublicKey: author.pubPath,
+        approverPublicKey: trusted,
+        approvalFile,
+      });
+      expect(ok.result.approval_valid).toBe(true);
+      expect(ok.result.constitution_valid).toBe(true);
+      expect((ok.result.approval_chain as any).verdict).toBe("verified_chain");
+      expect(ok.exitCode).toBe(0);
+
+      // A historical receipt with only policy_hash is never reported as part
+      // of the approved chain, even though the approval itself is authentic.
+      const historical = await verifyJson(writeReceiptFor(constPath), {
+        constitution: constPath,
+        constitutionPublicKey: author.pubPath,
+        approverPublicKey: trusted,
+        approvalFile,
+      });
+      expect(historical.result.approval_valid).toBe(true);
+      expect((historical.result.approval_chain as any).verdict).toBe("missing_linkage");
+      expect(historical.exitCode).toBe(1);
+    });
+
+    it("refuses a duplicate approval from the same key without rewriting", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { author, a, b, constPath, approvalFile } = signedFixture();
+      const opts = {
+        privateKey: a.keyPath,
+        authorPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath, b.pubPath],
+        requiredApprovals: "2",
+        approvalFile,
+      };
+      expect((await captured(() => runApprove(constPath, opts))).exitCode).toBe(0);
+      const before = readFileSync(approvalFile, "utf-8");
+
+      // Retrying the same command must not double-count the same key.
+      const r = await captured(() => runApprove(constPath, opts));
+      expect(r.exitCode).toBe(1);
+      expect(r.out).toMatch(/already/i);
+      expect(readFileSync(approvalFile, "utf-8")).toBe(before);
+    });
+
+    it("refuses a signer outside the trusted approver set", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { author, a, b, constPath, approvalFile } = signedFixture();
+      const r = await captured(() => runApprove(constPath, {
+        privateKey: b.keyPath,
+        authorPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath],
+        approvalFile,
+      }));
+      expect(r.exitCode).toBe(1);
+      expect(existsSync(approvalFile)).toBe(false);
+    });
+
+    it("an ordinary policy update requires fresh approval (stale sidecar refused)", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { author, a, constPath, approvalFile } = signedFixture();
+      const base = {
+        authorPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath],
+      };
+      expect((await captured(() => runApprove(constPath, {
+        ...base, privateKey: a.keyPath, approvalFile,
+      }))).exitCode).toBe(0);
+
+      // Ordinary author-signed policy update.
+      const updated = loadConstitution(constPath);
+      updated.boundaries.push({ id: "B002", description: "New rule", category: "scope", severity: "low" });
+      saveConstitution(signConstitution(updated, author.kp.privateKey, "test@sanna.dev"), constPath);
+      const before = readFileSync(approvalFile, "utf-8");
+
+      const receiptPath = writeReceiptFor(constPath);
+      const stale = await verifyJson(receiptPath, {
+        constitution: constPath,
+        constitutionPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath],
+        approvalFile,
+      });
+      expect(stale.result.constitution_valid).toBe(true);
+      expect(stale.result.approval_valid).toBe(false);
+      expect(stale.exitCode).toBe(1);
+      expect(JSON.stringify(stale.result.errors)).toMatch(/stale/i);
+
+      const r = await captured(() => runApprove(constPath, {
+        ...base, privateKey: a.keyPath, approvalFile,
+      }));
+      expect(r.exitCode).toBe(1);
+      expect(r.out).toMatch(/stale/i);
+      expect(readFileSync(approvalFile, "utf-8")).toBe(before);
+
+      // A fresh request for the new revision works.
+      const freshFile = join(tmpDir, "fresh.approval.json");
+      expect((await captured(() => runApprove(constPath, {
+        ...base, privateKey: a.keyPath, approvalFile: freshFile,
+      }))).exitCode).toBe(0);
+      const fresh = await verifyJson(receiptPath, {
+        constitution: constPath,
+        constitutionPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath],
+        approvalFile: freshFile,
+      });
+      expect(fresh.result.approval_valid).toBe(true);
+    });
+
+    it("refuses expired terms without rewriting, and verify rejects them", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { author, a, b, constPath, approvalFile } = signedFixture();
+      const past = new Date(Date.now() - 5 * 3600_000);
+      const constitution = loadConstitution(constPath);
+      const env = addConstitutionApproval(
+        createConstitutionApproval(constitution, author.kp.publicKey, {
+          requester: "r", required_approvals: 2, expires_in_hours: 1, now: past,
+        }),
+        constitution, author.kp.publicKey, a.kp.privateKey, [a.kp.publicKey], { now: past },
+      );
+      writeFileSync(approvalFile, JSON.stringify(env, null, 2));
+      const before = readFileSync(approvalFile, "utf-8");
+
+      const r = await captured(() => runApprove(constPath, {
+        privateKey: b.keyPath,
+        authorPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath, b.pubPath],
+        approvalFile,
+      }));
+      expect(r.exitCode).toBe(1);
+      expect(r.out).toMatch(/expired/i);
+      expect(readFileSync(approvalFile, "utf-8")).toBe(before);
+    });
+
+    it("refuses tampered terms (lowered quorum) without rewriting", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { author, a, b, constPath, approvalFile } = signedFixture();
+      const trusted = [a.pubPath, b.pubPath];
+      await captured(() => runApprove(constPath, {
+        privateKey: a.keyPath, authorPublicKey: author.pubPath,
+        approverPublicKey: trusted, requiredApprovals: "2", approvalFile,
+      }));
+      const env = JSON.parse(readFileSync(approvalFile, "utf-8"));
+      env.terms.required_approvals = 1;
+      env.status = "approved";
+      writeFileSync(approvalFile, JSON.stringify(env, null, 2));
+      const before = readFileSync(approvalFile, "utf-8");
+
+      const r = await captured(() => runApprove(constPath, {
+        privateKey: b.keyPath, authorPublicKey: author.pubPath,
+        approverPublicKey: trusted, approvalFile,
+      }));
+      expect(r.exitCode).toBe(1);
+      expect(readFileSync(approvalFile, "utf-8")).toBe(before);
+
+      const v = await verifyJson(writeReceiptFor(constPath), {
+        constitution: constPath,
+        constitutionPublicKey: author.pubPath,
+        approverPublicKey: trusted,
+        approvalFile,
+      });
+      expect(v.result.approval_valid).toBe(false);
+      expect(v.exitCode).toBe(1);
+    });
+
+    it("refuses explicit terms that conflict with the authenticated request", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { author, a, b, constPath, approvalFile } = signedFixture();
+      const trusted = [a.pubPath, b.pubPath];
+      await captured(() => runApprove(constPath, {
+        privateKey: a.keyPath, authorPublicKey: author.pubPath,
+        approverPublicKey: trusted, requiredApprovals: "2", approvalFile,
+      }));
+      const before = readFileSync(approvalFile, "utf-8");
+      const r = await captured(() => runApprove(constPath, {
+        privateKey: b.keyPath, authorPublicKey: author.pubPath,
+        approverPublicKey: trusted, requiredApprovals: "1", approvalFile,
+      }));
+      expect(r.exitCode).toBe(1);
+      expect(readFileSync(approvalFile, "utf-8")).toBe(before);
+    });
+
+    it("refuses a legacy sidecar (diagnostics only) in approve and verify", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { author, a, constPath, approvalFile } = signedFixture();
+      const legacy = createApprovalRequest(loadConstitution(constPath).policy_hash!, "r");
+      signApproval(legacy, a.kp.privateKey);
+      writeFileSync(approvalFile, JSON.stringify(legacy, null, 2));
+      const before = readFileSync(approvalFile, "utf-8");
+
+      const r = await captured(() => runApprove(constPath, {
+        privateKey: a.keyPath, authorPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath], approvalFile,
+      }));
+      expect(r.exitCode).toBe(1);
+      expect(r.out).toMatch(/legacy/i);
+      expect(readFileSync(approvalFile, "utf-8")).toBe(before);
+
+      const v = await verifyJson(writeReceiptFor(constPath), {
+        constitution: constPath,
+        constitutionPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath],
+        approvalFile,
+      });
+      expect(v.result.approval_valid).toBe(false);
+      expect(v.exitCode).toBe(1);
+    });
+
+    it("does not accept a legacy approval block embedded in a receipt", async () => {
+      const { author, a, constPath } = signedFixture();
+      const legacy = createApprovalRequest(loadConstitution(constPath).policy_hash!, "r");
+      signApproval(legacy, a.kp.privateKey);
+      const receiptPath = writeReceiptFor(constPath);
+      const receipt = JSON.parse(readFileSync(receiptPath, "utf-8"));
+      receipt.constitution_ref.constitution_approval = legacy;
+      delete receipt.receipt_signature;
+      const receiptKey = generateKeypair();
+      signReceipt(receipt, receiptKey.privateKey, "test");
+      writeFileSync(receiptPath, JSON.stringify(receipt, null, 2));
+      writeFileSync(`${receiptPath}.pub`, exportPublicKeyPem(receiptKey.publicKey));
+
+      const v = await verifyJson(receiptPath, {
+        constitution: constPath,
+        constitutionPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath],
+      });
+      expect(v.result.approval_valid).toBe(false);
+      expect(v.exitCode).toBe(1);
+    });
+
+    describe("receipt → exact revision → approval chain", () => {
+      async function approvedFixture(name: string) {
+        const { runApprove } = await import("../src/commands/approve.js");
+        const fx = signedFixture(name);
+        const r = await captured(() => runApprove(fx.constPath, {
+          privateKey: fx.a.keyPath,
+          authorPublicKey: fx.author.pubPath,
+          approverPublicKey: [fx.a.pubPath],
+          approvalFile: fx.approvalFile,
+        }));
+        expect(r.exitCode).toBe(0);
+        const chainOpts = {
+          constitution: fx.constPath,
+          constitutionPublicKey: fx.author.pubPath,
+          approverPublicKey: [fx.a.pubPath],
+          approvalFile: fx.approvalFile,
+        };
+        return { ...fx, chainOpts };
       }
+
+      it("verified chain: authenticated receipt names the exact approved revision", async () => {
+        const fx = await approvedFixture("chain-ok");
+        const v = await verifyJson(writeReceiptFor(fx.constPath, fx.author.kp.publicKey), fx.chainOpts);
+        expect(v.exitCode).toBe(0);
+        expect(v.result.valid).toBe(true);
+        expect(v.result.receipt_valid).toBe(true);
+        expect(v.result.approval_valid).toBe(true);
+        const chain = v.result.approval_chain as any;
+        expect(chain.verdict).toBe("verified_chain");
+        expect(chain.approval_state).toBe("approved");
+        expect(chain.linkage.verdict).toBe("verified");
+        expect(chain.linkage.linked).toBe(true);
+        expect(chain.linkage.receipt_signature_verified).toBe(true);
+        expect(chain.linkage.reference.key_id).toBe(getKeyId(fx.author.kp.publicKey));
+        expect(chain.linkage.reference.scheme).toBe("constitution_sig_v2");
+        expect(chain.linkage.current_revision.revision_digest).toBe(
+          JSON.parse(readFileSync(fx.approvalFile, "utf-8")).terms.revision.revision_digest,
+        );
+      });
+
+      it("historical receipt without a revision reference: inspectable, approval authentic, chain missing", async () => {
+        const fx = await approvedFixture("chain-historical");
+        const receiptPath = writeReceiptFor(fx.constPath);
+        const v = await verifyJson(receiptPath, fx.chainOpts);
+        expect(v.result.receipt_valid).toBe(true);
+        expect(v.result.approval_valid).toBe(true);
+        const chain = v.result.approval_chain as any;
+        expect(chain.verdict).toBe("missing_linkage");
+        expect(chain.linkage.verdict).toBe("missing_reference");
+        expect(chain.linkage.linked).toBe(false);
+        expect(v.result.valid).toBe(false);
+        expect(v.exitCode).toBe(1);
+        expect(JSON.stringify(v.result.errors)).toMatch(/missing_linkage/);
+
+        // Backward inspection: the summary names the verdict instead of failing opaquely.
+        const { runVerify } = await import("../src/commands/verify.js");
+        const summary = await captured(() => runVerify(receiptPath, {
+          ...fx.chainOpts, publicKey: `${receiptPath}.pub`,
+        }));
+        expect(summary.exitCode).toBe(1);
+        expect(summary.out).toContain("Approval:     VALID");
+        expect(summary.out).toContain("Approval chain: missing_linkage (receipt linkage: missing_reference)");
+
+        // Receipt-only verification of the same historical receipt is unaffected.
+        const plain = await verifyJson(receiptPath, {});
+        expect(plain.exitCode).toBe(0);
+        expect(plain.result.valid).toBe(true);
+        expect(plain.result.approval_chain).toBeNull();
+      });
+
+      it("never claims linkage without the trusted receipt key", async () => {
+        const fx = await approvedFixture("chain-nokey");
+        const receiptPath = writeReceiptFor(fx.constPath, fx.author.kp.publicKey);
+
+        const noKey = await verifyJson(receiptPath, { ...fx.chainOpts, publicKey: undefined });
+        expect(noKey.result.approval_valid).toBe(true);
+        expect((noKey.result.approval_chain as any).verdict).toBe("unauthenticated_linkage");
+        expect((noKey.result.approval_chain as any).linkage.reference_matches_current).toBe(true);
+        expect(noKey.exitCode).toBe(1);
+
+        const other = keyFiles("chain-other-receipt-key");
+        const wrongKey = await verifyJson(receiptPath, { ...fx.chainOpts, publicKey: other.pubPath });
+        expect(wrongKey.result.receipt_valid).toBe(false);
+        expect((wrongKey.result.approval_chain as any).verdict).toBe("unauthenticated_linkage");
+        expect(wrongKey.exitCode).toBe(1);
+      });
+
+      it("copying the author signature into a signed historical receipt does not create linkage", async () => {
+        const fx = await approvedFixture("chain-forged");
+        const receiptPath = writeReceiptFor(fx.constPath);
+        const receipt = JSON.parse(readFileSync(receiptPath, "utf-8"));
+        Object.assign(
+          receipt.constitution_ref,
+          buildReceiptConstitutionRef(loadConstitution(fx.constPath), fx.author.kp.publicKey),
+        );
+        writeFileSync(receiptPath, JSON.stringify(receipt, null, 2));
+
+        const v = await verifyJson(receiptPath, fx.chainOpts);
+        expect(v.result.receipt_valid).toBe(false);
+        expect((v.result.approval_chain as any).verdict).toBe("unauthenticated_linkage");
+        expect(v.exitCode).toBe(1);
+      });
+
+      it("receipt bound to a superseded revision is mismatched against the fresh approval", async () => {
+        const { runApprove } = await import("../src/commands/approve.js");
+        const fx = await approvedFixture("chain-superseded");
+        const oldReceipt = writeReceiptFor(fx.constPath, fx.author.kp.publicKey);
+
+        // Ordinary author-signed update, then a fresh approval for the new revision.
+        const updated = loadConstitution(fx.constPath);
+        updated.boundaries.push({ id: "B002", description: "New rule", category: "scope", severity: "low" });
+        saveConstitution(signConstitution(updated, fx.author.kp.privateKey, "test@sanna.dev"), fx.constPath);
+        const freshFile = join(tmpDir, "chain-superseded-fresh.approval.json");
+        expect((await captured(() => runApprove(fx.constPath, {
+          privateKey: fx.a.keyPath,
+          authorPublicKey: fx.author.pubPath,
+          approverPublicKey: [fx.a.pubPath],
+          approvalFile: freshFile,
+        }))).exitCode).toBe(0);
+
+        const mismatched = await verifyJson(oldReceipt, { ...fx.chainOpts, approvalFile: freshFile });
+        expect(mismatched.result.receipt_valid).toBe(true);
+        expect(mismatched.result.approval_valid).toBe(true);
+        const chain = mismatched.result.approval_chain as any;
+        expect(chain.verdict).toBe("mismatched_linkage");
+        expect(chain.linkage.verdict).toBe("mismatched");
+        expect(chain.linkage.receipt_signature_verified).toBe(true);
+        expect(JSON.stringify(chain.linkage.errors)).toMatch(/signature does not match/);
+        expect(mismatched.exitCode).toBe(1);
+
+        // The old sidecar is stale against the current document and refused outright.
+        const stale = await verifyJson(oldReceipt, fx.chainOpts);
+        expect(stale.result.approval_valid).toBe(false);
+        expect((stale.result.approval_chain as any).verdict).toBe("approval_not_accepted");
+        expect((stale.result.approval_chain as any).approval_state).toBe("stale");
+        expect(stale.exitCode).toBe(1);
+
+        // A receipt produced under the new revision links to the fresh approval.
+        const fresh = await verifyJson(
+          writeReceiptFor(fx.constPath, fx.author.kp.publicKey),
+          { ...fx.chainOpts, approvalFile: freshFile },
+        );
+        expect((fresh.result.approval_chain as any).verdict).toBe("verified_chain");
+        expect(fresh.exitCode).toBe(0);
+      });
+
+      it("rejects an approval envelope embedded in the receipt cleanly", async () => {
+        const fx = await approvedFixture("chain-embedded");
+        const receiptPath = writeReceiptFor(fx.constPath, fx.author.kp.publicKey);
+        const receipt = JSON.parse(readFileSync(receiptPath, "utf-8"));
+        receipt.constitution_ref.constitution_approval = JSON.parse(readFileSync(fx.approvalFile, "utf-8"));
+        delete receipt.receipt_signature;
+        const receiptKey = generateKeypair();
+        signReceipt(receipt, receiptKey.privateKey, "test");
+        writeFileSync(receiptPath, JSON.stringify(receipt, null, 2));
+        writeFileSync(`${receiptPath}.pub`, exportPublicKeyPem(receiptKey.publicKey));
+
+        const embeddedOnly = await verifyJson(receiptPath, {
+          constitution: fx.constPath,
+          constitutionPublicKey: fx.author.pubPath,
+          approverPublicKey: [fx.a.pubPath],
+        });
+        expect(embeddedOnly.result.approval_valid).toBe(false);
+        expect((embeddedOnly.result.approval_chain as any).verdict).toBe("unsupported_approval_claim");
+        expect(JSON.stringify(embeddedOnly.result.errors)).toMatch(/not supported by the pinned receipt schema/);
+        expect(embeddedOnly.exitCode).toBe(1);
+
+        // With the real sidecar supplied, the embedded claim is ignored, not trusted.
+        const withSidecar = await verifyJson(receiptPath, fx.chainOpts);
+        expect(JSON.stringify(withSidecar.result.warnings)).toMatch(/Ignoring approval envelope embedded/);
+        expect((withSidecar.result.approval_chain as any).verdict).toBe("verified_chain");
+        expect(withSidecar.exitCode).toBe(0);
+      });
+    });
+
+    it("verify refuses sidecar acceptance without a trusted author key", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { author, a, constPath, approvalFile } = signedFixture();
+      await captured(() => runApprove(constPath, {
+        privateKey: a.keyPath, authorPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath], approvalFile,
+      }));
+      const v = await verifyJson(writeReceiptFor(constPath), {
+        constitution: constPath,
+        approverPublicKey: [a.pubPath],
+        approvalFile,
+      });
+      expect(v.result.approval_valid).toBe(false);
+      expect(v.exitCode).toBe(1);
+    });
+
+    it.each(["0", "-1", "1.5", "abc", "2x"])("rejects invalid --required-approvals %s", async (n) => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { author, a, constPath, approvalFile } = signedFixture();
+      const r = await captured(() => runApprove(constPath, {
+        privateKey: a.keyPath, authorPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath], requiredApprovals: n, approvalFile,
+      }));
+      expect(r.exitCode).toBe(1);
+      expect(existsSync(approvalFile)).toBe(false);
+    });
+
+    it("refuses a v1-signed constitution with re-sign guidance", async () => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const author = keyFiles("v1-author");
+      const a = keyFiles("v1-approver");
+      const constPath = join(tmpDir, "v1.yaml");
+      saveConstitution(
+        signConstitution(makeConstitution(), author.kp.privateKey, "test@sanna.dev", 1),
+        constPath,
+      );
+      const approvalFile = join(tmpDir, "v1.approval.json");
+      const r = await captured(() => runApprove(constPath, {
+        privateKey: a.keyPath, authorPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath], approvalFile,
+      }));
+      expect(r.exitCode).toBe(1);
+      expect(r.out).toMatch(/constitution_sig_v2/);
+      expect(r.out).toMatch(/sanna sign/);
+      expect(existsSync(approvalFile)).toBe(false);
+    });
+
+    describe("sidecar path aliasing", () => {
+      it.each(["same", "symlink", "hardlink"])("refuses a sidecar that aliases the constitution (%s)", async (kind) => {
+        const { runApprove } = await import("../src/commands/approve.js");
+        const { author, a, constPath } = signedFixture(`alias-${kind}`);
+        const before = readFileSync(constPath, "utf-8");
+        let approvalFile = constPath;
+        if (kind === "symlink") {
+          approvalFile = join(tmpDir, `alias-${kind}.approval.json`);
+          symlinkSync(constPath, approvalFile);
+        } else if (kind === "hardlink") {
+          approvalFile = join(tmpDir, `alias-${kind}.approval.json`);
+          linkSync(constPath, approvalFile);
+        }
+        const r = await captured(() => runApprove(constPath, {
+          privateKey: a.keyPath, authorPublicKey: author.pubPath,
+          approverPublicKey: [a.pubPath], approvalFile,
+        }));
+        expect(r.exitCode).toBe(1);
+        expect(r.out).toMatch(/alias/i);
+        expect(readFileSync(constPath, "utf-8")).toBe(before);
+      });
+    });
+
+    describe("concurrent signers", () => {
+      it("waits for a held sidecar lock and re-reads, so a concurrent approval is not lost", async () => {
+        const { runApprove } = await import("../src/commands/approve.js");
+        const { author, a, b, constPath, approvalFile } = signedFixture("lock-wait");
+        const c = keyFiles("lock-wait-approver-c");
+        const trusted = [a.pubPath, b.pubPath, c.pubPath];
+        const trustedKeys = [a.kp.publicKey, b.kp.publicKey, c.kp.publicKey];
+
+        expect((await captured(() => runApprove(constPath, {
+          privateKey: a.keyPath, authorPublicKey: author.pubPath,
+          approverPublicKey: trusted, requiredApprovals: "3", approvalFile,
+        }))).exitCode).toBe(0);
+
+        // Signer B holds the sidecar lock while C starts.
+        const lockPath = `${approvalFile}.lock`;
+        writeFileSync(lockPath, "held-by-test", { flag: "wx" });
+        const pending = captured(() => runApprove(constPath, {
+          privateKey: c.keyPath, authorPublicKey: author.pubPath,
+          approverPublicKey: trusted, approvalFile, lockTimeoutMs: 10_000,
+        }));
+        await new Promise((r) => setTimeout(r, 200));
+
+        // B's independently valid transaction completes, then B releases.
+        const constitution = loadConstitution(constPath);
+        const withB = addConstitutionApproval(
+          JSON.parse(readFileSync(approvalFile, "utf-8")),
+          constitution, author.kp.publicKey, b.kp.privateKey, trustedKeys,
+        );
+        writeFileSync(approvalFile, JSON.stringify(withB, null, 2));
+        unlinkSync(lockPath);
+
+        const r = await pending;
+        expect(r.exitCode).toBe(0);
+        const env = JSON.parse(readFileSync(approvalFile, "utf-8"));
+        expect(new Set(env.approvals.map((x: { approver_key_id: string }) => x.approver_key_id)))
+          .toEqual(new Set([a.kp.keyId, b.kp.keyId, c.kp.keyId]));
+        expect(verifyConstitutionApproval(env, constitution, author.kp.publicKey, trustedKeys).accepted).toBe(true);
+        expect(existsSync(lockPath)).toBe(false);
+      });
+
+      it("times out on a held lock without writing or removing the other holder's lock", async () => {
+        const { runApprove } = await import("../src/commands/approve.js");
+        const { author, a, b, constPath, approvalFile } = signedFixture("lock-timeout");
+        const trusted = [a.pubPath, b.pubPath];
+        await captured(() => runApprove(constPath, {
+          privateKey: a.keyPath, authorPublicKey: author.pubPath,
+          approverPublicKey: trusted, requiredApprovals: "2", approvalFile,
+        }));
+        const before = readFileSync(approvalFile, "utf-8");
+        const lockPath = `${approvalFile}.lock`;
+        writeFileSync(lockPath, "held-by-test", { flag: "wx" });
+
+        const r = await captured(() => runApprove(constPath, {
+          privateKey: b.keyPath, authorPublicKey: author.pubPath,
+          approverPublicKey: trusted, approvalFile, lockTimeoutMs: 150,
+        }));
+        expect(r.exitCode).toBe(1);
+        expect(r.out).toMatch(/retry/i);
+        expect(readFileSync(approvalFile, "utf-8")).toBe(before);
+        expect(readFileSync(lockPath, "utf-8")).toBe("held-by-test");
+      });
+
+      it("public CLI: parallel signer processes never lose a successful approval", async () => {
+        const repoRoot = resolve(import.meta.dirname, "../../..");
+        const cliEntry = resolve(import.meta.dirname, "../src/index.ts");
+        const { author, constPath, approvalFile } = signedFixture("parallel");
+        const signers = [0, 1, 2, 3].map((i) => keyFiles(`parallel-signer-${i}`));
+        const trustedArgs = signers.flatMap((s) => ["--approver-public-key", s.pubPath]);
+
+        const runCli = (signer: (typeof signers)[number]) =>
+          new Promise<{ code: number | null; out: string }>((done) => {
+            const child = spawn(process.execPath, [
+              "--import", "tsx", cliEntry, "approve", constPath,
+              "--private-key", signer.keyPath,
+              "--author-public-key", author.pubPath,
+              ...trustedArgs,
+              "--required-approvals", String(signers.length),
+              "--approval-file", approvalFile,
+            ], { cwd: repoRoot });
+            let out = "";
+            child.stdout.on("data", (d) => { out += String(d); });
+            child.stderr.on("data", (d) => { out += String(d); });
+            child.on("close", (code) => done({ code, out }));
+          });
+
+        const results = await Promise.all(signers.map((s) => runCli(s)));
+        // A competing call may fail only with an explicit retry instruction;
+        // it is then retried explicitly.
+        for (const [i, res] of results.entries()) {
+          if (res.code !== 0) {
+            expect(res.out).toMatch(/retry/i);
+            const again = await runCli(signers[i]);
+            expect(again.code, again.out).toBe(0);
+          }
+        }
+
+        const env = JSON.parse(readFileSync(approvalFile, "utf-8"));
+        expect(new Set(env.approvals.map((x: { approver_key_id: string }) => x.approver_key_id)))
+          .toEqual(new Set(signers.map((s) => s.kp.keyId)));
+        const v = verifyConstitutionApproval(
+          env, loadConstitution(constPath), author.kp.publicKey, signers.map((s) => s.kp.publicKey),
+        );
+        expect(v.accepted).toBe(true);
+        expect(existsSync(`${approvalFile}.lock`)).toBe(false);
+      }, 120_000);
+    });
+
+    it.each(["0", "-2", "abc"])("rejects invalid --expires-in-hours %s", async (h) => {
+      const { runApprove } = await import("../src/commands/approve.js");
+      const { author, a, constPath, approvalFile } = signedFixture();
+      const r = await captured(() => runApprove(constPath, {
+        privateKey: a.keyPath, authorPublicKey: author.pubPath,
+        approverPublicKey: [a.pubPath], expiresInHours: h, approvalFile,
+      }));
+      expect(r.exitCode).toBe(1);
+      expect(existsSync(approvalFile)).toBe(false);
     });
   });
 

@@ -9,6 +9,9 @@ import {
   generateKeypair,
   exportPrivateKeyPem,
   exportPublicKeyPem,
+  loadConstitution,
+  signConstitution,
+  saveConstitution,
 } from "@sanna-ai/core";
 import type { Receipt, ReceiptSink, SinkResult } from "@sanna-ai/core";
 
@@ -63,11 +66,27 @@ function makeConstitutionYaml(overrides?: Record<string, unknown>): string {
   });
 }
 
+/**
+ * Sign the fixture constitution in tmpDir with a fresh author key and write
+ * that key as the trusted author public key (constitution.public_key_path in
+ * makeConfig), so enforced startup authenticates a genuinely signed policy.
+ */
+function signFixtureConstitution(): void {
+  const constitutionPath = join(tmpDir, "constitution.yaml");
+  const author = generateKeypair();
+  saveConstitution(
+    signConstitution(loadConstitution(constitutionPath), author.privateKey, "test-author"),
+    constitutionPath,
+  );
+  writeFileSync(join(tmpDir, "author-public.pem"), exportPublicKeyPem(author.publicKey));
+}
+
 function makeConfig(overrides?: Partial<GatewayConfig>): GatewayConfig {
   return {
     listen: { transport: "stdio" },
     constitution: {
       path: join(tmpDir, "constitution.yaml"),
+      public_key_path: join(tmpDir, "author-public.pem"),
     },
     enforcement: {
       mode: "enforced",
@@ -87,6 +106,7 @@ function makeConfig(overrides?: Partial<GatewayConfig>): GatewayConfig {
 async function createTestClient(
   config: GatewayConfig,
 ): Promise<{ client: Client; gateway: SannaGateway }> {
+  signFixtureConstitution();
   const gw = new SannaGateway(config);
   gateway = gw;
   await gw.start();
@@ -450,7 +470,9 @@ describe("SannaGateway", () => {
     expect(meta._sanna_receipt.enforcement_surface).toBe("gateway");
   }, 30_000);
 
-  it("should emit receipt with invariants_scope = full [SAN-213]", async () => {
+  // No declared custom invariants, but C1/C3 are not run (no observed context /
+  // instruction), so a checked call receipt never claims "full" (spec 2.16.2).
+  it("should emit receipt with invariants_scope = limited [SAN-213]", async () => {
     const { client } = await createTestClient(makeConfig());
     const result = await client.callTool({
       name: "echo_echo",
@@ -462,7 +484,7 @@ describe("SannaGateway", () => {
     const receiptText = texts.find((t: string) => t.includes("_sanna_receipt"));
     expect(receiptText).toBeDefined();
     const meta = JSON.parse(receiptText!);
-    expect(meta._sanna_receipt.invariants_scope).toBe("full");
+    expect(meta._sanna_receipt.invariants_scope).toBe("limited");
   }, 30_000);
 
   it("should emit past-participle enforcement.action when tool is denied [SAN-213]", async () => {
@@ -497,6 +519,7 @@ async function createTestClientWithSink(
   config: GatewayConfig,
   sink: ReceiptSink,
 ): Promise<{ client: Client; gateway: SannaGateway }> {
+  signFixtureConstitution();
   const gw = new SannaGateway(config, sink);
   gateway = gw;
   await gw.start();

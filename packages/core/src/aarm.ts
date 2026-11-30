@@ -12,8 +12,10 @@
 import type { KeyObject } from "node:crypto";
 
 import { computeFingerprints } from "./receipt.js";
-import { verify, getKeyId, sanitizeForSigning } from "./crypto.js";
-import { canonicalize } from "./hashing.js";
+import { describeEd25519KeyProblem } from "./crypto.js";
+import { RECEIPT_CANONICAL_PROFILE } from "./hashing.js";
+import type { ReceiptCanonicalProfile } from "./hashing.js";
+import { evaluateReceiptEvidence } from "./verifier.js";
 
 // Decision-enum mapping table (code primitive per SAN-356 G2).
 // Sanna receipts use the LEFT keys; AARM names are RIGHT values.
@@ -38,6 +40,22 @@ export interface CheckResult {
   status: string;
   message: string;
   evidence: Record<string, unknown>[];
+  /** Optional machine-readable detail (R5: signature/unsigned counts). */
+  detail?: Record<string, unknown>;
+}
+
+/**
+ * R5 signature accounting. Every receipt is counted exactly once: a
+ * fingerprint failure, or (fingerprint intact) authenticated / failed /
+ * signed-but-unverified (no key) / unsigned.
+ */
+export interface R5SignatureCounts {
+  key_provided: boolean;
+  fingerprint_failed: number;
+  signature_authenticated: number;
+  signature_failed: number;
+  signature_unverified: number;
+  unsigned: number;
 }
 
 export interface AarmReport {
@@ -51,10 +69,11 @@ export interface AarmReport {
 
 function verifyFingerprintForAarm(
   receipt: Record<string, unknown>,
+  profile: ReceiptCanonicalProfile,
 ): { ok: boolean; computed: string; expected: string } {
   try {
     const { receipt_fingerprint: computed16, full_fingerprint: computed64 } =
-      computeFingerprints(receipt);
+      computeFingerprints(receipt, profile);
     const expected16 = String(receipt.receipt_fingerprint ?? "");
     const expected64 = String(receipt.full_fingerprint ?? "");
     if (computed16 !== expected16) {
@@ -69,25 +88,48 @@ function verifyFingerprintForAarm(
   }
 }
 
-function verifySignatureForAarm(
+/**
+ * Canonical profile + signature verdict for one receipt from the verifier's
+ * single-profile evidence evaluation, so the fingerprint and signature R5
+ * reports always come from the same profile (never a fingerprint under one
+ * profile paired with a signature under the other). Content hashes are not
+ * part of R5 (unchanged scope).
+ */
+function tamperEvidenceForAarm(
   receipt: Record<string, unknown>,
-  publicKey: KeyObject,
-): boolean {
+  publicKey: KeyObject | undefined,
+): { profile: ReceiptCanonicalProfile; signatureOk: boolean } {
   try {
-    const sigBlock = receipt.receipt_signature as Record<string, unknown> | undefined;
-    if (!sigBlock?.signature) return false;
-    const signatureB64 = String(sigBlock.signature);
-    const expectedKeyId = getKeyId(publicKey);
-    if (sigBlock.key_id !== expectedKeyId) return false;
-    const signable = structuredClone(receipt);
-    (signable.receipt_signature as Record<string, unknown>).signature = "";
-    const sanitized = sanitizeForSigning(signable);
-    const canonical = canonicalize(sanitized);
-    const data = Buffer.from(canonical, "utf-8");
-    return verify(data, signatureB64, publicKey);
+    const evidence = evaluateReceiptEvidence(receipt, publicKey, { checkContentHashes: false });
+    const signatureOk = evidence.signatureErrors === null || evidence.signatureErrors.length === 0;
+    return { profile: evidence.profile, signatureOk };
   } catch {
-    return false;
+    // Same as before: an uncomputable fingerprint is reported by
+    // verifyFingerprintForAarm below; no signature success is claimed.
+    return { profile: RECEIPT_CANONICAL_PROFILE, signatureOk: false };
   }
+}
+
+/** Human summary of R5 signature counts; never claims more than was authenticated. */
+function r5SignatureSummary(counts: R5SignatureCounts): string {
+  const parts: string[] = [];
+  if (counts.key_provided) {
+    parts.push(
+      `${counts.signature_authenticated} signature(s) authenticated against the provided public key`,
+    );
+  }
+  if (counts.signature_failed) {
+    parts.push(`${counts.signature_failed} signature(s) failed verification`);
+  }
+  if (counts.signature_unverified) {
+    parts.push(
+      `${counts.signature_unverified} signed receipt(s) not authenticated (no public key provided)`,
+    );
+  }
+  if (counts.unsigned) {
+    parts.push(`${counts.unsigned} unsigned receipt(s)`);
+  }
+  return parts.join("; ");
 }
 
 // ── R1-R6 check functions ────────────────────────────────────────────
@@ -325,46 +367,91 @@ export function checkR5TamperEvident(
 ): CheckResult {
   const failing: Record<string, unknown>[] = [];
 
+  // A supplied verification key must be Ed25519; otherwise no signature can
+  // be checked and "valid signatures" must not be reported.
+  if (publicKey != null) {
+    const keyProblem = describeEd25519KeyProblem(publicKey, "any", "Signature verification key");
+    if (keyProblem !== null) {
+      return {
+        requirement: "R5",
+        name: "Tamper-Evident Receipts",
+        status: "FAIL",
+        message: keyProblem,
+        evidence: [{ receipt_fingerprint: null, issue: keyProblem }],
+      };
+    }
+  }
+
+  const counts: R5SignatureCounts = {
+    key_provided: publicKey != null,
+    fingerprint_failed: 0,
+    signature_authenticated: 0,
+    signature_failed: 0,
+    signature_unverified: 0,
+    unsigned: 0,
+  };
+
   for (const r of receipts) {
-    const { ok, computed, expected } = verifyFingerprintForAarm(r);
+    // Signatures are checked only when a key is supplied and the receipt
+    // carries one (unchanged R5 scope).
+    const sigBlock = r.receipt_signature as Record<string, unknown> | null | undefined;
+    const signed = typeof sigBlock?.signature === "string" && sigBlock.signature !== "";
+    const keyForReceipt = publicKey != null && signed ? publicKey : undefined;
+    const { profile, signatureOk } = tamperEvidenceForAarm(r, keyForReceipt);
+    const { ok, computed, expected } = verifyFingerprintForAarm(r, profile);
     if (!ok) {
+      counts.fingerprint_failed += 1;
       failing.push({
         receipt_fingerprint: r.receipt_fingerprint ?? null,
         issue: `fingerprint mismatch (computed ${computed.slice(0, 16)}, expected ${expected.slice(0, 16)})`,
       });
       continue;
     }
-    if (publicKey != null) {
-      const sigBlock = r.receipt_signature as Record<string, unknown> | undefined;
-      if (sigBlock?.signature) {
-        if (!verifySignatureForAarm(r, publicKey)) {
-          failing.push({
-            receipt_fingerprint: r.receipt_fingerprint ?? null,
-            issue: "signature verification failed",
-          });
-        }
-      }
+    if (!signed) {
+      counts.unsigned += 1;
+    } else if (!keyForReceipt) {
+      counts.signature_unverified += 1;
+    } else if (signatureOk) {
+      counts.signature_authenticated += 1;
+    } else {
+      counts.signature_failed += 1;
+      failing.push({
+        receipt_fingerprint: r.receipt_fingerprint ?? null,
+        issue: "signature verification failed",
+      });
     }
   }
+
+  const summary = r5SignatureSummary(counts);
 
   if (failing.length) {
     return {
       requirement: "R5",
       name: "Tamper-Evident Receipts",
       status: "FAIL",
-      message: `${failing.length} receipt(s) failed cryptographic integrity check`,
+      message:
+        `${failing.length} receipt(s) failed cryptographic integrity check` +
+        (summary ? ` (${summary})` : ""),
       evidence: failing,
+      detail: { ...counts },
     };
+  }
+
+  let message: string;
+  if (publicKey != null && receipts.length > 0 && counts.signature_authenticated === receipts.length) {
+    message = `All ${receipts.length} receipt(s) have valid fingerprints and signatures`;
+  } else {
+    message =
+      `All ${receipts.length} receipt(s) have valid fingerprints` + (summary ? `; ${summary}` : "");
   }
 
   return {
     requirement: "R5",
     name: "Tamper-Evident Receipts",
     status: "PASS",
-    message:
-      `All ${receipts.length} receipt(s) have valid fingerprints` +
-      (publicKey != null ? " and signatures" : ""),
+    message,
     evidence: [],
+    detail: { ...counts },
   };
 }
 

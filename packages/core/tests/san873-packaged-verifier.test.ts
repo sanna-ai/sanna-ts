@@ -54,9 +54,10 @@ const coreDir = resolve(__dirname, ".."); // packages/core
 // It uses allOf rule index 16 ("CFC-A: enforcement.halt_reason present
 // requires enforcement.action=halted", spec Section 4.6) -- a CONDITIONAL
 // if/then rule, not an unconditional required-field rule already covered
-// by the hand-rolled checks in verifier.ts (grep confirms "halt_reason"
-// and "constitution_status_evidence" appear nowhere in verifier.ts /
-// verifier-manifest.ts). The receipt satisfies the `if` (enforcement.
+// by the hand-rolled checks in verifier.ts ("halt_reason" appears nowhere in
+// verifier.ts / verifier-manifest.ts; the hand-rolled CFC-C check only runs
+// when constitution_status_evidence is present, and this receipt carries
+// none). The receipt satisfies the `if` (enforcement.
 // halt_reason is present as a string) but violates the `then`
 // (enforcement.action must be the const "halted"; this receipt uses
 // "warned", which receipt generation's own PASS-status override makes

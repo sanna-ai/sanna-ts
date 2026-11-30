@@ -17,6 +17,8 @@ import {
   checkR5TamperEvident,
   checkR6IdentityBinding,
 } from "../src/aarm.js";
+import { generateKeypair, loadPublicKey } from "../src/crypto.js";
+import { generateReceipt, signReceipt } from "../src/receipt.js";
 
 const SPEC_FIXTURES = resolve(__dirname, "../../../spec/fixtures/receipts");
 
@@ -311,6 +313,93 @@ describe("R5: checkR5TamperEvident", () => {
     // Without public key, signature is not checked; fingerprint still must pass
     const result = checkR5TamperEvident([r]);
     expect(result.status).toBe("PASS");
+  });
+
+  it("PASS: published fixtures authenticate against the published fixture key", () => {
+    const receipts = ["full-featured", "fail-halted", "pass-single-check"].map(loadFixture);
+    const pub = loadPublicKey(resolve(SPEC_FIXTURES, "../keypairs/test-author.pub"));
+    const result = checkR5TamperEvident(receipts, pub);
+    expect(result.status).toBe("PASS");
+    expect(result.message).toBe("All 3 receipt(s) have valid fingerprints and signatures");
+    expect(result.detail).toMatchObject({ signature_authenticated: 3, unsigned: 0 });
+  });
+
+  it("no key: signed receipts are reported as not authenticated", () => {
+    const result = checkR5TamperEvident([loadFixture("full-featured")]);
+    expect(result.status).toBe("PASS");
+    expect(result.message).not.toContain("signatures");
+    expect(result.message).toContain("1 signed receipt(s) not authenticated (no public key provided)");
+    expect(result.detail).toMatchObject({ key_provided: false, signature_unverified: 1 });
+  });
+});
+
+describe("R5: mixed signed / unsigned evidence", () => {
+  function freshReceipt(): Record<string, unknown> {
+    return generateReceipt({
+      correlation_id: "aarm-r5-mixed",
+      inputs: { query: "test" },
+      outputs: { response: "test" },
+      checks: [],
+      enforcementSurface: "gateway",
+      invariantsScope: "full",
+      agent_identity: { agent_session_id: "aarm-r5-session" },
+    }) as unknown as Record<string, unknown>;
+  }
+
+  it("with the trusted key, authenticated and unsigned receipts are counted separately", () => {
+    const kp = generateKeypair();
+    const receipts = [
+      signReceipt(freshReceipt(), kp.privateKey, "operator"),
+      signReceipt(freshReceipt(), kp.privateKey, "operator"),
+      freshReceipt(),
+    ];
+    const result = checkR5TamperEvident(receipts, kp.publicKey);
+    expect(result.status).toBe("PASS");
+    expect(result.message).not.toContain("and signatures");
+    expect(result.message).toContain("2 signature(s) authenticated against the provided public key");
+    expect(result.message).toContain("1 unsigned receipt(s)");
+    expect(result.detail).toEqual({
+      key_provided: true,
+      fingerprint_failed: 0,
+      signature_authenticated: 2,
+      signature_failed: 0,
+      signature_unverified: 0,
+      unsigned: 1,
+    });
+  });
+
+  it("without a key, signed receipts are unverified and unsigned are counted", () => {
+    const kp = generateKeypair();
+    const result = checkR5TamperEvident([signReceipt(freshReceipt(), kp.privateKey, "operator"), freshReceipt()]);
+    expect(result.status).toBe("PASS");
+    expect(result.message).not.toContain("signatures");
+    expect(result.detail).toMatchObject({ signature_unverified: 1, unsigned: 1 });
+  });
+
+  it("a receipt signed by a different key fails and is counted as failed", () => {
+    const signer = generateKeypair();
+    const other = generateKeypair();
+    const result = checkR5TamperEvident(
+      [signReceipt(freshReceipt(), signer.privateKey, "operator"), freshReceipt()],
+      other.publicKey,
+    );
+    expect(result.status).toBe("FAIL");
+    expect(result.evidence[0]).toHaveProperty("issue", "signature verification failed");
+    expect(result.detail).toMatchObject({ signature_failed: 1, unsigned: 1 });
+  });
+
+  it("aggregate report JSON carries the R5 detail only on R5", () => {
+    const kp = generateKeypair();
+    const report = aggregateAarmReport(
+      [signReceipt(freshReceipt(), kp.privateKey, "operator"), freshReceipt()],
+      kp.publicKey,
+    );
+    const parsed = JSON.parse(formatAarmReport(report, "json"));
+    const r5 = parsed.checks.find((c: { requirement: string }) => c.requirement === "R5");
+    expect(r5.detail).toMatchObject({ signature_authenticated: 1, unsigned: 1 });
+    for (const c of parsed.checks.filter((c: { requirement: string }) => c.requirement !== "R5")) {
+      expect(c).not.toHaveProperty("detail");
+    }
   });
 });
 
