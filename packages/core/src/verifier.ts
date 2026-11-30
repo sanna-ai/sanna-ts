@@ -21,7 +21,12 @@ import {
 } from "./hashing.js";
 import type { ReceiptCanonicalProfile } from "./hashing.js";
 import { verify, getKeyId, sanitizeForSigning, describeEd25519KeyProblem } from "./crypto.js";
-import { computeContentHashes, computeFingerprints } from "./receipt.js";
+import {
+  checksTriggerSelectionAmbiguous,
+  computeContentHashes,
+  computeFingerprints,
+  computeNullTriggerNonNullFingerprints,
+} from "./receipt.js";
 import type { VerificationResult, VerifyReceiptOptions, Check } from "./types.js";
 import {
   verifySessionManifestReceipt,
@@ -321,6 +326,31 @@ function checkFingerprint(
 
   const expected16 = String(receipt.receipt_fingerprint ?? "");
   const expected64 = String(receipt.full_fingerprint ?? "");
+
+  if (checksTriggerSelectionAmbiguous(receipt)) {
+    // Spec §4.3.1: every triggered_by is null or omitted and at least one is
+    // an explicit null. Either supported selection rule may have been used;
+    // the full fingerprint is REQUIRED and BOTH fingerprints must match one
+    // rule's pair under this single profile.
+    const candidates = [
+      { receipt_fingerprint: computed16, full_fingerprint: computed64 },
+      computeNullTriggerNonNullFingerprints(receipt, profile),
+    ];
+    if (
+      expected64 &&
+      candidates.some(
+        (c) => c !== null && c.receipt_fingerprint === receipt.receipt_fingerprint && c.full_fingerprint === receipt.full_fingerprint,
+      )
+    ) {
+      return errors;
+    }
+    if (!expected64) {
+      errors.push(
+        "full_fingerprint is required when no check has a non-null triggered_by and " +
+          "at least one has an explicit null triggered_by (spec Section 4.3.1)",
+      );
+    }
+  }
 
   if (computed16 !== expected16 || (strict && receipt.receipt_fingerprint !== computed16)) {
     errors.push(

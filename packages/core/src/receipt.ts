@@ -49,6 +49,62 @@ export function computeFingerprintInput(
   receipt: Record<string, unknown>,
   profile: ReceiptCanonicalProfile = RECEIPT_CANONICAL_PROFILE,
 ): string {
+  // Writer convention (unchanged): expanded check fields when any check has a
+  // triggered_by key, including an explicit null (spec §4.3.1).
+  return fingerprintInputWith(receipt, profile, "key_present");
+}
+
+/**
+ * Spec §4.3 check-field selection rules. "non_null": expanded set iff some
+ * check has a non-null triggered_by (spec rule; Python SDK). "key_present":
+ * expanded set iff some check has a triggered_by key, even null (TypeScript
+ * SDK writer through 1.6.0). They differ only when
+ * checksTriggerSelectionAmbiguous() holds.
+ */
+type ChecksSelectionRule = "key_present" | "non_null";
+
+/**
+ * True when the spec §4.3 check-field selection is ambiguous: no check has a
+ * non-null triggered_by and at least one has an explicit `triggered_by: null`.
+ * Malformed `checks` are never ambiguous.
+ */
+export function checksTriggerSelectionAmbiguous(receipt: Record<string, unknown>): boolean {
+  const checks = receipt.checks;
+  if (!Array.isArray(checks)) return false;
+  let explicitNull = false;
+  for (const c of checks) {
+    if (c === null || typeof c !== "object" || Array.isArray(c)) return false;
+    const check = c as Record<string, unknown>;
+    if (check.triggered_by === undefined) continue; // omitted
+    if (check.triggered_by !== null) return false;
+    explicitNull = true;
+  }
+  return explicitNull;
+}
+
+/**
+ * Verifier-only (spec §4.3.1): the fingerprint pair under the non-null
+ * selection rule, under `profile`, ONLY for a receipt where
+ * checksTriggerSelectionAmbiguous() holds; null otherwise. No other formula
+ * variant is produced. Writers never call this.
+ */
+export function computeNullTriggerNonNullFingerprints(
+  receipt: Record<string, unknown>,
+  profile: ReceiptCanonicalProfile = RECEIPT_CANONICAL_PROFILE,
+): { receipt_fingerprint: string; full_fingerprint: string } | null {
+  if (!checksTriggerSelectionAmbiguous(receipt)) return null;
+  const input = fingerprintInputWith(receipt, profile, "non_null");
+  return {
+    receipt_fingerprint: hashContent(input, 16),
+    full_fingerprint: hashContent(input, 64),
+  };
+}
+
+function fingerprintInputWith(
+  receipt: Record<string, unknown>,
+  profile: ReceiptCanonicalProfile,
+  checksRule: ChecksSelectionRule,
+): string {
   const hashObj = (obj: unknown): string => hashReceiptObj(obj, profile);
   const correlationId = (receipt.correlation_id as string) ?? "";
 
@@ -65,7 +121,9 @@ export function computeFingerprintInput(
 
   // checks_hash — optional fields default to null (not undefined) to match Python's None serialization
   const checks = (receipt.checks as Record<string, unknown>[]) ?? [];
-  const hasEnforcementFields = checks.some((c) => c.triggered_by !== undefined);
+  const hasEnforcementFields = checksRule === "non_null"
+    ? checks.some((c) => c.triggered_by !== undefined && c.triggered_by !== null)
+    : checks.some((c) => c.triggered_by !== undefined);
   let checksData: Record<string, unknown>[];
   if (hasEnforcementFields) {
     checksData = checks.map((c) => ({
