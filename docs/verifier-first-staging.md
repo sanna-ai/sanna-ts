@@ -12,7 +12,8 @@ writer (gateway, middleware, `generate`, signer services) emits the new
 format. This runbook stages the single-receipt verifier in both runtimes,
 the `sanna-verify` bin in `@sanna-ai/cli` (new in 1.6.0) and the existing
 `sanna-verify` console script in the Python `sanna` package. The Python
-repo's `docs/deployment-tiers.md` has a short Python version.
+repo's `docs/deployment-tiers.md` has a short Python summary and uses §3
+below as its installation recipe.
 
 Paths, key names and receipt IDs below are examples. Production values come
 from operator configuration. The phase 3 tamper and unsigned copies live in a
@@ -75,7 +76,7 @@ scrubbed `PATH`, so the broker never runs the bin directly.
 ```
 
 The venv's `python` links to a pinned base interpreter (for example under
-`/opt/sanna-runtime/python-3.12`), which is root-owned and immutable as well.
+`/opt/sanna-runtime/python-3.10`), which is root-owned and immutable as well.
 
 The broker builds a fresh environment such as
 `{"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8"}` and
@@ -123,80 +124,217 @@ The two runtimes differ elsewhere too, so brokers parse each one separately.
 | Failure exits | `1` for every failure, including usage errors | `2` schema or usage error, `3` fingerprint, `4` consistency, `5` other, including strict failures, a missing file and invalid JSON |
 | Historical TS receipt | valid with a `LEGACY_UTF16_KEY_ORDER` warning | valid with a legacy-profile warning |
 | Unreadable or non-JSON receipt | stderr message and no stdout JSON | stderr message and no stdout JSON |
+| Receipt `timestamp` | rejected when more than 5 minutes ahead of the reader host's clock or earlier than 2024-01-01 (existing behavior) | no clock check |
+
+The TypeScript timestamp window predates 1.6.0 and depends on the reader
+host's clock. Keep reader clocks synchronized. A receipt rejected only for
+its timestamp is still a reject. Investigate it, and never re-sign it.
 
 ## 3. Building the readers
 
-Each reader gets its own directory, built from the exact tested candidate
-artifacts, pinned by lock and digest, and run on the minimum supported
-runtime or later (Node 22, Python 3.10). Readers share no module resolution
-with writers or with each other. Avoid global installs, `npx`, `pipx run` and
-in-place upgrades. A new version goes into a new directory, and the broker
-configuration switches to it.
+This section is the one installation recipe for the 1.6.0 handoff. The
+Python repo's `docs/deployment-tiers.md` points here. It installs the exact
+delivered artifacts with the delivered locks. The target is a macOS arm64
+host with Node 22 and CPython 3.10, the runtimes and platform that the
+delivered lock and wheels target. Each reader gets its own new directory.
+Readers share no module resolution with writers or with each other. Avoid
+global installs, `npx`, `pipx run`, `npm install` and in-place upgrades.
+`npm install` writes a new lock and permits dependency drift even when the
+Sanna archives match. A new version goes into a new directory, and the
+broker configuration switches to it. The previous reader directories stay
+unchanged until rollback (§6) no longer needs them.
 
-Build on a build host from the candidate directory, which holds the
-tarballs, the Python wheelhouse, `requirements.lock` and `SHA256SUMS`. The
-digest of `SHA256SUMS` must equal the value the coordinator recorded for the
-tested candidate. On macOS use `shasum -a 256` in place of `sha256sum`.
+The handoff delivers this layout:
 
-```sh
-cd /opt/sanna-verify/artifacts/1.6.0
-sha256sum SHA256SUMS        # compare with the recorded value
-sha256sum -c SHA256SUMS     # every listed file must report OK
+```text
+artifacts/
+├── SHA256SUMS            manifest of every other delivered file
+├── typescript/
+│   ├── package.json
+│   ├── package-lock.json
+│   ├── SHA256SUMS
+│   └── the three Sanna archives (cli, core, gateway), *.tgz
+└── python/
+    ├── requirements.lock
+    ├── metadata.json
+    ├── wheelhouse/       CPython 3.10 macOS arm64 wheels
+    └── …
 ```
 
-### TypeScript
+The SHA-256 of the top-level `artifacts/SHA256SUMS` is an operator input.
+Take it from the coordinator's trusted handoff for this candidate, never
+from the artifact tree, a repository or this document. §3.1–3.3 run as an
+unprivileged build account without `sudo`, so they can be rehearsed in a
+fresh staging directory from any relocated copy of the handoff. Only the
+deployment steps in §3.4 use `sudo`. The handoff, staging, record and reader
+paths are arbitrary absolute paths and may contain spaces. Keep them outside
+every writer and receipt directory. The commands use the macOS tools
+`shasum`, `stat -f`, BSD `find`/`chown` and the `wheel` group, and run under
+`/bin/bash`.
+
+### 3.1 Session, inputs and writer baseline
+
+Start a clean shell so that no `NODE_*`, `npm_config_*`, `PIP_*` or
+`PYTHON*` variable from the operator's environment reaches npm or pip.
 
 ```bash
-A=/opt/sanna-verify/artifacts/1.6.0
-R=/opt/sanna-verify/ts-1.6.0
-NODE=/opt/sanna-runtime/node-22/bin/node
-export PATH=/opt/sanna-runtime/node-22/bin:/usr/bin:/bin   # npm runs on the pinned Node
+env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash --noprofile --norc
+```
 
-"$NODE" --version                                          # v22 or later
+```bash
+set -eo pipefail
+umask 022
 
-install -d -m 0755 "$R"
-cd "$R"
-cat > package.json <<EOF
-{
-  "name": "sanna-verify-reader",
-  "private": true,
-  "engines": { "node": ">=22.0.0" },
-  "dependencies": {
-    "@sanna-ai/cli": "file:$A/sanna-ai-cli-1.6.0.tgz",
-    "@sanna-ai/core": "file:$A/sanna-ai-core-1.6.0.tgz",
-    "@sanna-ai/gateway": "file:$A/sanna-ai-gateway-1.6.0.tgz"
-  }
+HANDOFF='/path/to/handoff'            # directory that contains artifacts/
+MANIFEST_SHA256='…'                   # from the trusted handoff
+STAGE='/path/to/new staging dir'      # must not exist yet
+REC='/path/to/new install records'    # must not exist yet; kept with the phase records
+R="$STAGE/ts-1.6.0"                   # TypeScript reader; at deployment the final path (§3.4)
+P="$STAGE/py-1.6.0"                   # Python reader; at deployment the final path (§3.4)
+NPM_CACHE="$HOME/.npm"                # npm cache; for an offline install, one already populated (§3.2)
+# Writers on this host, from the phase 0 inventory (§6). List every one.
+# ( none ) records that the host has none of that kind. An empty list fails.
+WRITER_NODE_DIRS=( '/path/to/writer project' )        # directories holding package-lock.json
+WRITER_PYTHONS=( '/path/to/writer venv/bin/python' )  # writer interpreters
+
+NODE_HOME=/opt/sanna-runtime/node-22
+NODE="$NODE_HOME/bin/node"
+PYBASE=/opt/sanna-runtime/python-3.10/bin/python3.10
+A="$STAGE/artifacts"
+export PATH="$NODE_HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin"   # npm runs on the pinned Node
+export npm_config_userconfig=/dev/null PIP_CONFIG_FILE=/dev/null
+test "$(command -v npm)" = "$NODE_HOME/bin/npm"
+
+printf '%s\n' "$MANIFEST_SHA256" | grep -Eqx '[0-9a-f]{64}'  # a digest was supplied
+test ! -e "$STAGE"
+test ! -e "$REC"
+mkdir "$STAGE"
+mkdir -p "$REC"
+
+# Copy, then verify the copy that will be installed
+cp -R "$HANDOFF/artifacts" "$A"
+cd "$A"
+test -z "$(find . -type l)"                                         # no symbolic links
+test "$(shasum -a 256 < SHA256SUMS | awk '{print $1}')" = "$MANIFEST_SHA256"
+shasum -a 256 -c SHA256SUMS                                         # every line reports OK
+find . -type f ! -path ./SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort > "$REC/delivered-files.txt"
+sed -E 's/^[0-9a-f]{64} [ *]//; s|^\./||' SHA256SUMS | LC_ALL=C sort > "$REC/listed-files.txt"
+diff "$REC/listed-files.txt" "$REC/delivered-files.txt"            # nothing unlisted or missing
+chmod -R a-w "$A"
+
+# New, empty reader directories (created here when staging, by §3.4 at deployment)
+mkdir -p "$R" "$P"
+test -z "$(find "$R" "$P" -mindepth 1)"
+
+# Writer graph. Reads only. Fails unless every listed writer yields its lock
+# digest and a dependency listing that includes Sanna.
+writer_graph() {
+  local w out
+  if [ "${#WRITER_NODE_DIRS[@]}" -eq 0 ] || [ "${#WRITER_PYTHONS[@]}" -eq 0 ]; then
+    echo 'writer inventory is empty; list the writers or ( none )' >&2; return 1
+  fi
+  if [ "${WRITER_NODE_DIRS[*]}" = none ]; then
+    echo '## npm writers: none'
+  else
+    for w in "${WRITER_NODE_DIRS[@]}"; do
+      printf '## npm %s\n' "$w"
+      shasum -a 256 "$w/package-lock.json" || return 1
+      out=$(cd "$w" && npm ls --all --long --parseable) || return 1
+      grep -q '/node_modules/@sanna-ai/' <<<"$out" || { echo "no @sanna-ai package: $w" >&2; return 1; }
+      printf '%s\n' "$out"
+    done
+  fi
+  if [ "${WRITER_PYTHONS[*]}" = none ]; then
+    echo '## python writers: none'
+  else
+    for w in "${WRITER_PYTHONS[@]}"; do
+      printf '## python %s\n' "$w"
+      "$w" -I -c 'import importlib.metadata as m; print("sanna", m.version("sanna"))' || return 1
+      "$w" -I -m pip freeze --all || return 1
+    done
+  fi
 }
-EOF
+# Save the exact inventory and definition for the later comparisons (§3.4)
+{ declare -p PATH npm_config_userconfig WRITER_NODE_DIRS WRITER_PYTHONS; declare -f writer_graph; } \
+  > "$REC/writer-graph.sh"
+writer_graph > "$REC/writer-graph-before.txt"
+```
 
-npm install --omit=dev --ignore-scripts --engine-strict   # once, writes package-lock.json
-npm ci --omit=dev --ignore-scripts --engine-strict        # clean install from the lock
-npm audit --omit=dev --audit-level=high                   # needs registry access
+The manifest check fails closed. Every delivered file, including
+`typescript/SHA256SUMS`, must be listed and report `OK`, and no unlisted
+file may be present. A Finder `.DS_Store` or similar addition therefore
+fails the check. Copy the handoff again rather than editing the manifest.
+Only the verified, now read-only copy under `$A` is used below.
 
-# Lock entries and tarball digests
-"$NODE" -e '
-const pkgs = require("./package-lock.json").packages
-for (const [path, p] of Object.entries(pkgs))
-  if (path.includes("@sanna-ai/")) console.log(path, p.version, p.resolved, p.integrity)
-'
-for t in core gateway cli
-do
-  printf 'sanna-ai-%s sha512-%s\n' "$t" \
-    "$(openssl dgst -sha512 -binary "$A/sanna-ai-$t-1.6.0.tgz" | base64 | tr -d '\n')"
+The writer capture also fails closed. A missing lock, a failing `npm ls` or
+`pip`, or a writer without Sanna stops the session. Correct the inventory or
+escalate to the writer's owner. Never drop a writer, mask the failure or
+change a writer to make the capture pass.
+
+### 3.2 TypeScript reader
+
+```bash
+"$NODE" -e 'if (process.versions.node.split(".")[0] !== "22" ||
+  process.platform !== "darwin" || process.arch !== "arm64") {
+  console.error(process.version, process.platform, process.arch); process.exit(1) }'
+
+# npm ci with the delivered package.json, lock and archives together in the reader directory
+cp "$A/typescript/package.json" "$A/typescript/package-lock.json" "$A"/typescript/*.tgz "$R/"
+cd "$R"
+npm ci --omit=dev --ignore-scripts --engine-strict --no-audit --no-fund --cache "$NPM_CACHE"
+```
+
+This uses registry packages already in `$NPM_CACHE` and fetches the rest.
+npm checks every package, cached or fetched, against the lock's `integrity`
+value. Without registry access, point `NPM_CACHE` at a cache that already
+holds every registry package in the delivered lock and run this instead of
+the command above. A missing package then fails the install instead of
+reaching the network.
+
+```bash
+npm ci --offline --omit=dev --ignore-scripts --engine-strict --no-audit --no-fund --cache "$NPM_CACHE"
+```
+
+```bash
+# The installed copies are the delivered bytes, and npm ci left them unchanged
+for f in "$A"/typescript/*; do
+  case "${f##*/}" in SHA256SUMS) continue ;; esac
+  cmp "$f" "$R/${f##*/}"
 done
-npm ls --all --omit=dev @sanna-ai/core @sanna-ai/gateway @sanna-ai/cli
 
-"$NODE" "$R/node_modules/@sanna-ai/cli/dist/sanna-verify.js" --version   # 1.6.0
-chown -R root:root "$R" && chmod -R a-w,a+rX "$R"
+# The installed tree is the delivered lock's graph
+npm ls --all --omit=dev        # exit 0: nothing missing, extraneous or invalid
+"$NODE" -e '
+const fs = require("fs");
+const pkgs = require("./package-lock.json").packages;
+let bad = 0;
+for (const [p, e] of Object.entries(pkgs)) {
+  if (p === "" || e.dev || e.link) continue;
+  if (!fs.existsSync(p + "/package.json")) {
+    if (!e.optional) { console.error("missing", p); bad = 1; }
+    continue;
+  }
+  const v = JSON.parse(fs.readFileSync(p + "/package.json", "utf8")).version;
+  if (v !== e.version) { console.error("version", p, v, e.version); bad = 1; }
+  if (p.includes("@sanna-ai/")) console.log(p, e.version, e.resolved, e.integrity);
+}
+process.exit(bad);'
+for t in "$A"/typescript/*.tgz; do
+  printf '%s sha512-%s\n' "${t##*/}" \
+    "$(openssl dgst -sha512 -binary "$t" | base64 | tr -d '\n')"
+done
+npm ls --all --omit=dev --long --parseable > "$REC/reader-ts-graph.txt"
+
+test "$("$NODE" "$R/node_modules/@sanna-ai/cli/dist/sanna-verify.js" --version)" = 1.6.0
 ```
 
 The lock must list exactly `node_modules/@sanna-ai/cli`, `core` and
-`gateway`, each at `1.6.0`, resolved to the candidate tarball, with an
-integrity equal to that tarball's `sha512-` line. With no nested copies, the
-CLI and gateway both load this exact core. *(post-publication)* Declare the
-three packages as exact `"1.6.0"` and confirm that
-`npm view @sanna-ai/<name>@1.6.0 dist.integrity` matches the lock and the
-tarball digest.
+`gateway`, each at `1.6.0`, resolved to the copied archive, with an
+integrity equal to that archive's `sha512-` line. With no nested copies, the
+CLI and gateway both load this exact core. *(post-publication)* Use a
+package.json and lock that declare the three packages as exact `"1.6.0"`,
+and confirm that `npm view @sanna-ai/<name>@1.6.0 dist.integrity` matches
+the lock and the tarball digest.
 
 `--ignore-scripts` skips native postinstall builds such as `better-sqlite3`.
 The verify path loads SQLite lazily and never needs it, which phase 2 confirms
@@ -204,39 +342,104 @@ for the exact artifacts. As a contract self-check, a reader built the same
 way from 1.5.2 has no `dist/sanna-verify.js`, so the fixed argv exits nonzero
 and the harness must record a reject.
 
-### Python
+### 3.3 Python reader
 
 ```bash
-A=/opt/sanna-verify/artifacts/1.6.0
-P=/opt/sanna-verify/py-1.6.0
-PY=/opt/sanna-runtime/python-3.12/bin/python3
-
-"$PY" -I -c 'import sys
-assert sys.version_info >= (3, 10), sys.version
+"$PYBASE" -I -c 'import platform, sys
+assert sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 10), sys.version
+assert sys.platform == "darwin" and platform.machine() == "arm64", platform.platform()
 print(sys.version)'
 
-install -d -m 0755 "$P"
-"$PY" -I -m venv "$P/venv"
-install -m 0444 "$A/requirements.lock" "$P/requirements.lock"
-"$P/venv/bin/python" -I -m pip install --no-index --find-links "$A/wheelhouse" \
-  --only-binary :all: --require-hashes -r "$P/requirements.lock"
+"$PYBASE" -I -m venv "$P/venv"
+cp "$A/python/requirements.lock" "$P/requirements.lock"
+"$P/venv/bin/python" -I -m pip install --disable-pip-version-check --no-cache-dir \
+  --no-index --find-links "$A/python/wheelhouse" --only-binary :all: \
+  --no-deps --require-hashes -r "$P/requirements.lock"
 "$P/venv/bin/python" -I -m pip check
+cmp "$A/python/requirements.lock" "$P/requirements.lock"
 
 # Installed set equals the lock, and sanna resolves inside this venv
-diff <("$P/venv/bin/python" -I -m pip freeze | tr 'A-Z_' 'a-z-' | sort) \
-     <(grep -Eo '^[A-Za-z0-9._-]+==[^ \\]+' "$P/requirements.lock" | tr 'A-Z_' 'a-z-' | sort)
-"$P/venv/bin/python" -I -c 'import importlib.metadata as m, sanna
+diff <("$P/venv/bin/python" -I -m pip freeze | tr 'A-Z_' 'a-z-' | LC_ALL=C sort) \
+     <(grep -Eo '^[A-Za-z0-9._-]+==[^ \\]+' "$P/requirements.lock" | tr 'A-Z_' 'a-z-' | LC_ALL=C sort)
+"$P/venv/bin/python" -I -c 'import importlib.metadata as m, sanna, sys
+assert sanna.__file__.startswith(sys.prefix), sanna.__file__
 print(m.version("sanna"), sanna.__file__)'                    # 1.6.0, under $P/venv
+"$P/venv/bin/python" -I -m pip freeze --all > "$REC/reader-py-graph.txt"
 
-"$P/venv/bin/python" -I "$P/venv/bin/sanna-verify" --version   # sanna-verify 1.6.0
-chown -R root:root "$P" && chmod -R a-w,a+rX "$P"
+test "$("$P/venv/bin/python" -I "$P/venv/bin/sanna-verify" --version)" = "sanna-verify 1.6.0"
 ```
 
 `requirements.lock` pins every runtime dependency with `==` and
 `--hash=sha256:...`. Before publication its sanna line is
-`sanna==1.6.0 --hash=sha256:<candidate wheel digest from SHA256SUMS>`, which
-pip resolves from the local wheelhouse only. *(post-publication)* Drop
-`--no-index --find-links` and pin the PyPI wheel digest.
+`sanna==1.6.0 --hash=sha256:<candidate wheel digest>`, which pip resolves
+from `python/wheelhouse` only. `--no-deps` installs exactly the locked set,
+and `pip check` then confirms that the set is complete. *(post-publication)*
+Drop `--no-index --find-links` and pin the PyPI wheel digest.
+
+### 3.4 Writer comparison and deployment
+
+Every install, staged or deployed, ends with the unprivileged writer
+comparison. A staging rehearsal stops after it.
+
+```bash
+writer_graph > "$REC/writer-graph-after-install.txt"
+cmp "$REC/writer-graph-before.txt" "$REC/writer-graph-after-install.txt"
+```
+
+**Deployment (real adoption only).** Deployment installs directly into the
+final paths that the §2 argv names, with the same commands. Before §3.1, run
+this as the build account (or substitute its user and group) to create them
+empty and owned by that account:
+
+```bash
+R=/opt/sanna-verify/ts-1.6.0 P=/opt/sanna-verify/py-1.6.0
+[ ! -e "$R" ] && [ ! -e "$P" ] && sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0755 "$R" "$P"
+```
+
+Run §3.1–3.3 with `R` and `P` set to those paths and a new `STAGE` and
+`REC`, then the comparison above. Then make the trees root-owned and
+read-only (§4). On macOS root's group is `wheel`. `-h` changes the ownership
+of symbolic links such as `venv/bin/python` and `node_modules/.bin/*`
+without following them into the pinned runtime.
+
+```bash
+sudo chown -R -h root:wheel "$R" "$P"
+sudo chmod -R a-w,a+rX "$R" "$P"
+test -z "$(find "$R" "$P" \( ! -user root -o \( ! -type l \
+  \( -perm -0200 -o -perm -0020 -o -perm -0002 \) \) \) -print)"
+stat -f '%Su:%Sg %Sp %N' "$R" "$P" "$P/venv/bin/sanna-verify" \
+  "$R/node_modules/@sanna-ai/cli/dist/sanna-verify.js"
+
+# As the dedicated service identity (§4): readers run, nothing they touch is writable
+SVC=sanna-verify
+RECEIPTS='/path/to/receipt store'
+test "$SVC" != "$(id -un)"
+test "$(sudo -u "$SVC" "$NODE" "$R/node_modules/@sanna-ai/cli/dist/sanna-verify.js" --version)" = 1.6.0
+test "$(sudo -u "$SVC" "$P/venv/bin/python" -I "$P/venv/bin/sanna-verify" --version)" = "sanna-verify 1.6.0"
+sudo -u "$SVC" /bin/sh -c 'for d do test ! -w "$d" || { echo "writable: $d" >&2; exit 1; }; done' sh \
+  "$R" "$P" "$NODE_HOME" "${PYBASE%/bin/*}" "$RECEIPTS" /etc/sanna-verify/keys
+```
+
+At real adoption also confirm, on each production reader host, the checks
+that a staging rehearsal cannot show:
+
+- The service identity can read no signing key, `~/.sanna/keys`, registry
+  token or cloud credential (§4).
+- The boundary's actual downstream consumer receives the broker's verified
+  copy (phase 2).
+- After phase 1 passes, switch the broker configuration to the new
+  directories with the §2 argv unchanged. Then compare the writer graph again
+  in a shell started as in §3.1, using the saved inventory and definition:
+
+```bash
+. "$REC/writer-graph.sh"
+writer_graph > "$REC/writer-graph-after-switch.txt"
+cmp "$REC/writer-graph-before.txt" "$REC/writer-graph-after-switch.txt"
+```
+
+Any difference after installation or the switch means a reader change
+touched a writer. Stop and treat it as a failed phase. Keep the verified
+staging copy and `$REC` with the phase records. Nothing here deletes them.
 
 ## 4. Service isolation
 
@@ -264,26 +467,47 @@ signer public key for as long as its receipts may need verifying.
 | C2 new signed Python receipt (§3.1 UTF-8 order) | supplied by the coordinator outside the repos, with its public key | accepted by both runtimes |
 | C3 new signed TS receipt (§3.1 UTF-8 order) | supplied by the coordinator outside the repos, with its public key | accepted by both runtimes |
 
+Canaries are portable. Reader hosts need no repository checkout. Copy each
+canary and its public key into the canary directory unchanged, check C1
+against the digest above, check C2 and C3 against the digests supplied with
+the coordinator's handoff, and record every key's digest with
+`shasum -a 256`. The timestamp of each canary must fall inside the
+TypeScript clock window (§2) on the reader hosts.
+
 ## 6. Ordered runbook
 
 Run the phases in order and record each exit criterion before starting the
 next phase.
 
-**Phase 0. Freeze inputs.** Record the `SHA256SUMS` digest and the commit
+**Phase 0. Freeze inputs.** Take the top-level `artifacts/SHA256SUMS`
+digest from the coordinator's trusted handoff and record it with the commit
 each artifact was built from. Place C1–C3 and their public keys in the canary
-directory and record their digests. Confirm that no writer has been upgraded
-anywhere.
+directory and record their digests. Inventory the writers on every reader
+host: each Node project whose lock includes `@sanna-ai/*` and each Python
+interpreter whose environment includes `sanna`, covering gateways,
+middleware, `generate` callers and signer services. Record the locations, or
+record explicitly that a host has none of a kind. These lists feed
+`WRITER_NODE_DIRS` and `WRITER_PYTHONS` (§3.1). Confirm that no writer has
+been upgraded anywhere, and record the writer graph baseline (§3.1).
 
 **Phase 1. Build the readers.** Build both readers as in §3 and apply §4. As
 the service identity, confirm that writing to the receipt store fails, that
 no private key or credential is readable, and that the install trees are
 readable and unwritable. Exit when both readers report 1.6.0 through the
-pinned interpreters and every digest, lock and permission check passes.
+pinned interpreters, every digest, lock and permission check passes, and
+the writer graph after installation equals the baseline.
 
 **Phase 2. Positive canaries.** Through the broker, verify C1, C2 and C3 with
-each runtime, each under its own signer key. Exit when every run meets the
-§2 acceptance row, C1 shows the legacy-order warning, and the canary digests
-are unchanged.
+each runtime, each under its own signer key. The broker runs the exact §2
+argv as the service identity, never a hand-typed variant. For each accept,
+the broker records the SHA-256 of its work copy before running the verifier
+and hands that same copy to the boundary's actual downstream consumer. The
+consumer computes the SHA-256 of the bytes it received. That digest must
+equal both the broker's recorded digest and the canary's recorded digest.
+Hashing the broker's own copy twice does not show what the consumer received.
+Exit when every run meets the §2 acceptance row, C1 shows the legacy-order
+warning, every consumer digest matches, and the canary digests are
+unchanged.
 
 **Phase 3. Negative cases.** Each case must be a reject under the §2 rule.
 
@@ -315,7 +539,8 @@ those gates.
 **Phase 5. Production acceptance.** Repeat phases 1–3 on the production
 reader hosts with production permissions, broker and key configuration, and
 record the results per boundary in the phase 4 inventory. Staging results
-count as rehearsal only.
+count as rehearsal only. After each broker switch, the writer graph must
+still equal its baseline (§3.4).
 
 **Phase 6. Writer switch.** Writers stay on hold until every in-scope
 boundary has production evidence that it accepts C1 (the original historical
