@@ -274,6 +274,7 @@ export type {
   Enforcement,
   ConstitutionRef,
   VerificationResult,
+  VerifyReceiptOptions,
   Check,
   ReceiptQueryFilters,
   DriftStatus,

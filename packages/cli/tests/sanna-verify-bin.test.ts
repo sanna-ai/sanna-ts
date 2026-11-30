@@ -93,7 +93,8 @@ describe("sanna-verify bin (verify-only entry)", () => {
       correlation_id: "sanna-verify-bin",
       inputs: { query: "q", context: "c" },
       outputs: { response: "r" },
-      checks: [{ check_id: "C1", passed: true, severity: "info", evidence: null }],
+      // `name` is required by the pinned CheckResult schema (enforced by --strict).
+      checks: [{ check_id: "C1", name: "Context Grounding", passed: true, severity: "info", evidence: null }],
       agent_identity: { agent_session_id: "sess-bin" },
     };
     const signed = signReceipt(

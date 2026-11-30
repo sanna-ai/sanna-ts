@@ -34,7 +34,8 @@ function receiptParams(ref: R | undefined) {
     correlation_id: "cli-unicode",
     inputs: { [S]: "s", [P]: "p", nested: { [S]: 1, [P]: [{ [S]: true, [P]: null }] } },
     outputs: { "10": "ten", "9": "nine", [P]: { [S]: 0, [P]: 1 } },
-    checks: [{ check_id: "C1", passed: true, severity: "info", evidence: null }],
+    // `name` is required by the pinned CheckResult schema (enforced by --strict).
+    checks: [{ check_id: "C1", name: "Context Grounding", passed: true, severity: "info", evidence: null }],
     extensions: { "com.example.meta": { [S]: "s", [P]: "p" } },
     agent_identity: { agent_session_id: "sess-cli" },
     ...(ref ? { constitution_ref: ref } : {}),

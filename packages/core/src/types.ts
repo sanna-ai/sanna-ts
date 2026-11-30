@@ -443,6 +443,18 @@ export interface VerificationResult {
   errors_by_check?: Record<string, string[]>;
 }
 
+/** Options for verifyReceipt. */
+export interface VerifyReceiptOptions {
+  /**
+   * Strict standalone verdict (the CLI `--strict` path): full pinned receipt
+   * schema, exact short and full fingerprint comparison, exact content-hash
+   * comparison unless a supported content omission is attributed, and the
+   * format of all three nested gateway triad digests. Default false (the
+   * existing behavior).
+   */
+  strict?: boolean;
+}
+
 // ── Store types ─────────────────────────────────────────────────────
 
 export interface ReceiptQueryFilters {

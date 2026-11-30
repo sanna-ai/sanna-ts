@@ -29,7 +29,16 @@ rejects unknown options and extra arguments.
 With `--strict --public-key <trusted.pem>`, a receipt passes only when it is
 signed, the signature verifies under that key, and the fingerprint,
 content-hash, schema and status checks pass. A wrong key, tampered content,
-an unsigned receipt or a missing key each exit nonzero.
+an unsigned receipt or a missing key each exit nonzero. `--strict` validates
+the complete pinned receipt schema, including its `checks_version`-specific
+rules and the registered `tool_name` values. Both the short and the full
+fingerprint must match exactly. `context_hash` and `output_hash` must also
+match exactly, except for a supported content omission: a `hashes_only`
+gateway call attributed by its `content_omission` declaration or the
+verified signature, or the exact interceptor declaration. When
+`extensions["com.sanna.gateway"].receipt_triad` is present, all three of its
+digests must be 64 lowercase hex characters. Without `--strict`, the existing
+checks are unchanged.
 
 Both installs also ship ordinary SDK writer APIs and commands.
 `@sanna-ai/core` exports `signReceipt`, `generateKeypair` and `createBundle`,

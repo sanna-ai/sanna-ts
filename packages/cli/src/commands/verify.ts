@@ -110,7 +110,9 @@ export async function runVerify(
     result.errors.push(publicKeyError);
     result.valid = false;
   }
-  const receiptResult = verifyReceipt(receipt, publicKey);
+  // --strict reaches core: full pinned schema, exact fingerprint/content-hash
+  // comparisons and all three nested gateway triad digest formats.
+  const receiptResult = verifyReceipt(receipt, publicKey, { strict: options.strict === true });
 
   result.checks_performed.push(...receiptResult.checks_performed);
   result.errors.push(...receiptResult.errors);
@@ -456,7 +458,11 @@ export const verifyCommand = new Command("verify")
     "Revision-bound approval sidecar to verify (requires --constitution and --constitution-public-key). " +
       "Exits 0 only for a verified chain: receipt signed under --public-key and bound to the approved revision",
   )
-  .option("--strict", "Require receipt signature (fail if unsigned or no key)")
+  .option(
+    "--strict",
+    "Require a receipt signature (fail if unsigned or no key), the full pinned receipt schema " +
+      "and exact fingerprint and content digest comparisons",
+  )
   .option("--format <format>", "Output format: summary (default) or json", "summary")
   .action(async (file, opts) => {
     await runVerify(file, opts);

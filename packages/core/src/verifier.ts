@@ -22,7 +22,7 @@ import {
 import type { ReceiptCanonicalProfile } from "./hashing.js";
 import { verify, getKeyId, sanitizeForSigning, describeEd25519KeyProblem } from "./crypto.js";
 import { computeContentHashes, computeFingerprints } from "./receipt.js";
-import type { VerificationResult, Check } from "./types.js";
+import type { VerificationResult, VerifyReceiptOptions, Check } from "./types.js";
 import {
   verifySessionManifestReceipt,
   verifyInvocationAnomalyReceipt,
@@ -62,10 +62,40 @@ const NON_EVALUATED = new Set(["NOT_CHECKED", "ERRORED"]);
 // builder -- Ajv2020/addFormats types don't satisfy TS2020's constructor
 // constraint when resolved via Node16 moduleResolution.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-let _ajvValidate: ((data: unknown) => boolean) & { errors?: any[] | null } | null = null;
+type AjvValidateFn = ((data: unknown) => boolean) & { errors?: any[] | null };
+
+// One cached Ajv instance (formats enabled) shared by both compiled validators.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let _ajv: any = null;
+let _ajvValidate: AjvValidateFn | null = null;
+let _ajvFullValidate: AjvValidateFn | null = null;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function getAjvValidator(): ((data: unknown) => boolean) & { errors?: any[] | null } {
+function getAjv(): any {
+  if (_ajv) return _ajv;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const ajv = new (Ajv2020 as any)({ allErrors: true, strict: false });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (addFormats as any)(ajv);
+  _ajv = ajv;
+  return ajv;
+}
+
+/**
+ * Full pinned receipt schema (embedded receipt.schema.json: every property,
+ * required field, pattern, enum -- including the registered tool_name values
+ * -- format and the checks_version-conditional allOf rules), compiled once.
+ * Used only on the strict path (`verifyReceipt(..., { strict: true })`, i.e.
+ * `sanna verify --strict` / `sanna-verify --strict`). The default path keeps
+ * the conditional-only validator below.
+ */
+function getFullSchemaValidator(): AjvValidateFn {
+  if (_ajvFullValidate) return _ajvFullValidate;
+  _ajvFullValidate = getAjv().compile(receiptSchema) as AjvValidateFn;
+  return _ajvFullValidate;
+}
+
+function getAjvValidator(): AjvValidateFn {
   if (_ajvValidate) return _ajvValidate;
   const fullSchema = receiptSchema as { allOf?: unknown[] };
   // Compile ONLY the allOf conditional rules, not the full property/required
@@ -78,17 +108,13 @@ function getAjvValidator(): ((data: unknown) => boolean) & { errors?: any[] | nu
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "allOf": fullSchema.allOf ?? [],
   };
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const ajv = new (Ajv2020 as any)({ allErrors: true, strict: false });
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (addFormats as any)(ajv);
-  _ajvValidate = ajv.compile(conditionalSchema) as typeof _ajvValidate;
-  return _ajvValidate!;
+  _ajvValidate = getAjv().compile(conditionalSchema) as AjvValidateFn;
+  return _ajvValidate;
 }
 
 // ── Individual checks ────────────────────────────────────────────────
 
-function checkSchema(receipt: Record<string, unknown>): string[] {
+function checkSchema(receipt: Record<string, unknown>, strict = false): string[] {
   const errors: string[] = [];
   const required = [
     "spec_version", "checks_version", "receipt_id",
@@ -191,13 +217,22 @@ function checkSchema(receipt: Record<string, unknown>): string[] {
   // same receipts fail in both Python (jsonschema) and TS (ajv). Error
   // message text differs between libraries (expected); error presence is
   // the parity gate.
+  //
+  // Strict: the complete pinned schema (a superset of the allOf rules), as
+  // the Python reader applies it. Its own checks_version-conditional rules
+  // make it version-appropriate (e.g. tool_name required from cv 9,
+  // agent_identity required at cv 10 and forbidden at cv 6-9).
   try {
-    const validate = getAjvValidator();
+    const validate = strict ? getFullSchemaValidator() : getAjvValidator();
     const valid = validate(receipt);
     if (!valid && validate.errors) {
       for (const err of validate.errors) {
         const path = err.instancePath || "/";
-        const msg = `Schema validation failed: ${err.message} (at ${path})`;
+        const extra =
+          strict && typeof err.params?.additionalProperty === "string"
+            ? ` '${err.params.additionalProperty}'`
+            : "";
+        const msg = `Schema validation failed: ${err.message}${extra} (at ${path})`;
         // Dedup: skip if a hand-rolled check already caught a violation
         // for the same field (avoids double-reporting missing agent_identity etc.)
         const fieldName = path.split("/").pop() ?? "";
@@ -268,9 +303,16 @@ function checkSignature(
   return errors;
 }
 
+/**
+ * Short and full fingerprint comparison. Default path: the full fingerprint
+ * is compared when the receipt stores one. Strict: both stored values must
+ * be exactly (same type, same text) the recomputed ones -- an absent or
+ * empty full_fingerprint is a mismatch, never a skipped comparison.
+ */
 function checkFingerprint(
   receipt: Record<string, unknown>,
   profile: ReceiptCanonicalProfile,
+  strict = false,
 ): string[] {
   const errors: string[] = [];
 
@@ -280,13 +322,13 @@ function checkFingerprint(
   const expected16 = String(receipt.receipt_fingerprint ?? "");
   const expected64 = String(receipt.full_fingerprint ?? "");
 
-  if (computed16 !== expected16) {
+  if (computed16 !== expected16 || (strict && receipt.receipt_fingerprint !== computed16)) {
     errors.push(
       `Fingerprint mismatch: computed '${computed16}', expected '${expected16}'`,
     );
   }
 
-  if (expected64 && computed64 !== expected64) {
+  if (strict ? receipt.full_fingerprint !== computed64 : expected64 && computed64 !== expected64) {
     errors.push(
       `Full fingerprint mismatch: computed '${computed64}', expected '${expected64}'`,
     );
@@ -295,15 +337,37 @@ function checkFingerprint(
   return errors;
 }
 
+/**
+ * context_hash / output_hash recomputation. Only called when the receipt has
+ * no supported, attributed content omission (gateway hashes_only stripped
+ * call, or the exact interceptor content_omission declaration); those skip
+ * the rehash in verifyReceipt. Default path: a digest is compared when it
+ * can be recomputed and the receipt stores one. Strict: every digest must be
+ * recomputable and exactly equal to the stored value -- an absent or empty
+ * stored digest, or absent content, is an error.
+ */
 function checkContentHashes(
   receipt: Record<string, unknown>,
   profile: ReceiptCanonicalProfile,
+  strict = false,
 ): string[] {
   const errors: string[] = [];
   const computed = computeContentHashes(receipt, profile);
   for (const field of ["context_hash", "output_hash"] as const) {
     const value = computed[field];
     const expected = String(receipt[field] ?? "");
+    if (strict) {
+      if (value === null) {
+        const content = field === "context_hash" ? "inputs" : "outputs";
+        errors.push(
+          `${field} cannot be recomputed: receipt has no ${content} and declares ` +
+            "no supported content omission",
+        );
+      } else if (receipt[field] !== value) {
+        errors.push(`${field} mismatch: computed '${value}', expected '${expected}'`);
+      }
+      continue;
+    }
     if (value !== null && expected && value !== expected) {
       errors.push(`${field} mismatch: computed '${value}', expected '${expected}'`);
     }
@@ -331,13 +395,14 @@ function evaluateEvidenceUnder(
   profile: ReceiptCanonicalProfile,
   publicKey: KeyObject | undefined,
   checkContent: boolean,
+  strict: boolean,
 ): ReceiptEvidence {
   const signatureErrors = publicKey ? checkSignature(receipt, publicKey, profile) : null;
   let fingerprintErrors: string[];
   let contentHashErrors: string[];
   try {
-    fingerprintErrors = checkFingerprint(receipt, profile);
-    contentHashErrors = checkContent ? checkContentHashes(receipt, profile) : [];
+    fingerprintErrors = checkFingerprint(receipt, profile, strict);
+    contentHashErrors = checkContent ? checkContentHashes(receipt, profile, strict) : [];
   } catch (e) {
     // Ordinary receipts keep their existing behavior (the error propagates).
     // Only where the profiles can disagree (e.g. a property name that is not
@@ -370,17 +435,23 @@ function evidenceIntact(e: ReceiptEvidence, includeSignature: boolean): boolean 
  *    (its signature errors are reported);
  * 3. else the §3.1 result.
  * Issuer labels (tool_name, signed_by, ...) play no part in the choice.
+ *
+ * `strict` applies the strict fingerprint / content-hash comparisons (see
+ * checkFingerprint, checkContentHashes) under every profile evaluated.
  */
 export function evaluateReceiptEvidence(
   receipt: Record<string, unknown>,
   publicKey?: KeyObject,
-  options: { checkContentHashes?: boolean } = {},
+  options: { checkContentHashes?: boolean; strict?: boolean } = {},
 ): ReceiptEvidence {
   const checkContent = options.checkContentHashes ?? true;
-  const current = evaluateEvidenceUnder(receipt, RECEIPT_CANONICAL_PROFILE, publicKey, checkContent);
+  const strict = options.strict === true;
+  const current = evaluateEvidenceUnder(receipt, RECEIPT_CANONICAL_PROFILE, publicKey, checkContent, strict);
   if (evidenceIntact(current, true) || !receiptKeyOrderDiverges(receipt)) return current;
 
-  const legacy = evaluateEvidenceUnder(receipt, LEGACY_RECEIPT_CANONICAL_PROFILE, publicKey, checkContent);
+  const legacy = evaluateEvidenceUnder(
+    receipt, LEGACY_RECEIPT_CANONICAL_PROFILE, publicKey, checkContent, strict,
+  );
   if (evidenceIntact(legacy, true)) return legacy;
   if (evidenceIntact(current, false)) return current;
   if (evidenceIntact(legacy, false)) return legacy;
@@ -1001,11 +1072,14 @@ function gatewayToolCall(
  *   the one profile governing the receipt's other evidence.
  * - Without that material (hashes_only, redacted, truncated) nothing is
  *   recomputed: GATEWAY_TRIAD_NOT_RECOMPUTED warning, never a match.
- * reasoning_hash is not checked here.
+ * reasoning_hash cannot be recomputed (the justification is not stored). With
+ * `strict` its format (bare 64 lowercase hex) is validated too, so all three
+ * nested digests are shape-checked, as in Python verify_receipt_triad.
  */
 export function checkGatewayTriad(
   receipt: Record<string, unknown>,
   profile: ReceiptCanonicalProfile,
+  options: { strict?: boolean } = {},
 ): { present: boolean; recomputed: boolean; errors: string[]; warnings: string[] } {
   const out = { present: false, recomputed: false, errors: [] as string[], warnings: [] as string[] };
   const gw = isPlainObject(receipt.extensions) ? receipt.extensions["com.sanna.gateway"] : undefined;
@@ -1014,9 +1088,13 @@ export function checkGatewayTriad(
   out.present = true;
 
   const inputHash = triad.input_hash;
+  const reasoningHash = triad.reasoning_hash;
   const actionHash = triad.action_hash;
   if (typeof inputHash !== "string" || !HEX64_RE.test(inputHash)) {
     out.errors.push(`input_hash has invalid format: '${String(inputHash ?? "")}'`);
+  }
+  if (options.strict === true && (typeof reasoningHash !== "string" || !HEX64_RE.test(reasoningHash))) {
+    out.errors.push(`reasoning_hash has invalid format: '${String(reasoningHash ?? "")}'`);
   }
   if (typeof actionHash !== "string" || !HEX64_RE.test(actionHash)) {
     out.errors.push(`action_hash has invalid format: '${String(actionHash ?? "")}'`);
@@ -1146,11 +1224,25 @@ export function checkConstitutionStatusBinding(
  *    constitution status evidence is present (checkConstitutionStatusBinding)
  * 6. Timestamp sanity
  * 7. Gateway Receipt Triad input/action commitment (checkGatewayTriad)
+ *
+ * `options.strict` (used by `sanna verify --strict` / `sanna-verify --strict`)
+ * additionally requires, for a successful verdict:
+ * - the complete pinned receipt schema (not only its conditional rules),
+ *   including the registered tool_name values and every digest pattern;
+ * - exact short AND full fingerprint comparison (no skip when absent/empty);
+ * - exact context_hash / output_hash comparison unless the content omission
+ *   is a supported, attributed one (gateway hashes_only stripped call, or the
+ *   exact interceptor content_omission declaration);
+ * - bare 64-hex input_hash, reasoning_hash and action_hash when the nested
+ *   extensions["com.sanna.gateway"].receipt_triad is present.
+ * Without it the behavior is unchanged.
  */
 export function verifyReceipt(
   receipt: Record<string, unknown>,
   publicKey?: KeyObject,
+  options: VerifyReceiptOptions = {},
 ): VerificationResult {
+  const strict = options.strict === true;
   const allErrors: string[] = [];
   const warnings: string[] = [];
   const checksPerformed: string[] = [];
@@ -1162,7 +1254,7 @@ export function verifyReceipt(
 
   // 1. Schema validation
   checksPerformed.push("schema");
-  const schemaErrors = checkSchema(receipt);
+  const schemaErrors = checkSchema(receipt, strict);
   record("schema", schemaErrors);
 
   // Legacy warning for pre-v1.3 receipts missing new fields. Mirrors Python verify.py:927-940.
@@ -1208,6 +1300,7 @@ export function verifyReceipt(
   const skipRehash = hashesOnly.stripped || interceptorOmission.declared;
   const evidence = evaluateReceiptEvidence(receipt, publicKey, {
     checkContentHashes: !skipRehash,
+    strict,
   });
 
   // 2. Signature verification
@@ -1262,7 +1355,7 @@ export function verifyReceipt(
 
   // Gateway Receipt Triad input/action commitment (spec §7.2), under the
   // same profile as the rest of the evidence.
-  const triad = checkGatewayTriad(receipt, evidence.profile);
+  const triad = checkGatewayTriad(receipt, evidence.profile, { strict });
   if (triad.recomputed) checksPerformed.push("gateway_triad");
   allErrors.push(...triad.errors);
   warnings.push(...triad.warnings);
